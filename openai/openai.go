@@ -194,12 +194,14 @@ type CompletionChunk struct {
 	Usage             *Usage                `json:"usage,omitempty"`
 }
 
+// ToolCall is a whole call, or in a stream one piece of one: as in OpenAI's stream,
+// a piece after the first has no id, type or name, and they are left out.
 type ToolCall struct {
-	ID       string `json:"id"`
+	ID       string `json:"id,omitempty"`
 	Index    int    `json:"index"`
-	Type     string `json:"type"`
+	Type     string `json:"type,omitempty"`
 	Function struct {
-		Name      string `json:"name"`
+		Name      string `json:"name,omitempty"`
 		Arguments string `json:"arguments"`
 	} `json:"function"`
 }
@@ -281,6 +283,22 @@ func ToToolCalls(tc []api.ToolCall) []ToolCall {
 	return toolCalls
 }
 
+// ToToolCallDeltas converts tool call pieces to OpenAI's streaming shape, where only
+// a call's first piece carries its id, type and name.
+func ToToolCallDeltas(deltas []api.ToolCallDelta) []ToolCall {
+	toolCalls := make([]ToolCall, len(deltas))
+	for i, d := range deltas {
+		toolCalls[i].Index = d.Index
+		toolCalls[i].ID = d.ID
+		if d.ID != "" || d.Function.Name != "" {
+			toolCalls[i].Type = "function"
+		}
+		toolCalls[i].Function.Name = d.Function.Name
+		toolCalls[i].Function.Arguments = d.Function.Arguments
+	}
+	return toolCalls
+}
+
 // ToChatCompletion converts an api.ChatResponse to ChatCompletion
 func ToChatCompletion(id string, r api.ChatResponse) ChatCompletion {
 	toolCalls := ToToolCalls(r.Message.ToolCalls)
@@ -315,7 +333,7 @@ func ToChatCompletion(id string, r api.ChatResponse) ChatCompletion {
 }
 
 func toChunk(id string, r api.ChatResponse, includeRole bool) ChatCompletionChunk {
-	toolCalls := ToToolCalls(r.Message.ToolCalls)
+	toolCalls := append(ToToolCallDeltas(r.Message.ToolCallDeltas), ToToolCalls(r.Message.ToolCalls)...)
 
 	var logprobs *ChoiceLogprobs
 	if len(r.Logprobs) > 0 {
@@ -358,7 +376,7 @@ func toChunk(id string, r api.ChatResponse, includeRole bool) ChatCompletionChun
 // includeRole controls whether the "role" field appears in the delta (should be true
 // only for the first chunk in a stream, matching the OpenAI spec).
 func ToStreamChunks(id string, r api.ChatResponse, includeRole bool) []ChatCompletionChunk {
-	hasMixedResponse := r.Message.Thinking != "" && (r.Message.Content != "" || len(r.Message.ToolCalls) > 0)
+	hasMixedResponse := r.Message.Thinking != "" && (r.Message.Content != "" || len(r.Message.ToolCalls) > 0 || len(r.Message.ToolCallDeltas) > 0)
 	if !hasMixedResponse {
 		return []ChatCompletionChunk{toChunk(id, r, includeRole)}
 	}

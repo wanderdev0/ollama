@@ -396,6 +396,13 @@ type Message struct {
 	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
 	ToolName   string      `json:"tool_name,omitempty"`
 	ToolCallID string      `json:"tool_call_id,omitempty"`
+
+	// ToolCallDeltas carries a tool call's arguments while the model is still writing
+	// them, in OpenAI's delta.tool_calls shape: the first delta for an index names the
+	// function, and each later one appends a piece to the arguments string. Only some
+	// models produce them. They are for display: the parsed call still arrives whole in
+	// ToolCalls once it is complete, and a call that never arrives there did not happen.
+	ToolCallDeltas []ToolCallDelta `json:"tool_call_deltas,omitempty"`
 }
 
 func (m *Message) UnmarshalJSON(b []byte) error {
@@ -413,6 +420,18 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 type ToolCall struct {
 	ID       string           `json:"id,omitempty"`
 	Function ToolCallFunction `json:"function"`
+}
+
+// ToolCallDelta is one piece of a tool call that is still being written.
+type ToolCallDelta struct {
+	Index    int                   `json:"index"`
+	ID       string                `json:"id,omitempty"`
+	Function ToolCallDeltaFunction `json:"function"`
+}
+
+type ToolCallDeltaFunction struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments"`
 }
 
 type ToolCallFunction struct {

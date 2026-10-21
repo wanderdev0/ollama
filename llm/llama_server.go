@@ -2185,6 +2185,13 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 					acc.name += tc.Function.Name
 				}
 				acc.arguments += tc.Function.Arguments
+				// Passed on as well as accumulated, so a client can show the call as it is
+				// written. The accumulated call is still the one that counts.
+				resp.Message.ToolCallDeltas = append(resp.Message.ToolCallDeltas, api.ToolCallDelta{
+					Index:    tc.Index,
+					ID:       tc.ID,
+					Function: api.ToolCallDeltaFunction{Name: tc.Function.Name, Arguments: tc.Function.Arguments},
+				})
 			}
 
 			if choice.FinishReason != nil {
@@ -2222,7 +2229,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				break
 			}
 
-			if resp.Message.Content != "" || resp.Message.Thinking != "" || len(resp.Logprobs) > 0 {
+			if resp.Message.Content != "" || resp.Message.Thinking != "" || len(resp.Message.ToolCallDeltas) > 0 || len(resp.Logprobs) > 0 {
 				if req.IncludeIntermediateMetrics {
 					resp.PromptEvalCount = lsResp.Timings.promptEvalCount()
 					resp.PromptEvalCachedCount = lsResp.Timings.CacheN

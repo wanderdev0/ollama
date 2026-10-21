@@ -1804,3 +1804,143 @@ func TestResponsesMiddlewareZstd(t *testing.T) {
 		})
 	}
 }
+
+// toolCallPieces returns each frame's tool calls, as decoded from the SSE stream.
+func toolCallPieces(t *testing.T, frames []string) [][]map[string]any {
+	t.Helper()
+	var out [][]map[string]any
+	for _, f := range frames {
+		if f == "[DONE]" {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(f), &chunk); err != nil {
+			t.Fatalf("bad frame %q: %v", f, err)
+		}
+		delta, _ := chunk["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+		var calls []map[string]any
+		for _, c := range delta["tool_calls"].([]any) {
+			calls = append(calls, c.(map[string]any))
+		}
+		out = append(out, calls)
+	}
+	return out
+}
+
+func writeChatResponses(t *testing.T, w *ChatWriter, responses ...api.ChatResponse) {
+	t.Helper()
+	for _, r := range responses {
+		data, _ := json.Marshal(r)
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+}
+
+func TestChatWriter_StreamToolCallDeltasReplaceWholeCall(t *testing.T) {
+	args := testArgs(map[string]any{"code": "print(1)"})
+	whole, _ := json.Marshal(args)
+
+	for _, tc := range []struct {
+		name   string
+		pieces []string
+	}{
+		// The pieces already add up to the call: the whole call adds nothing.
+		{"complete", []string{`{"code":"pri`, `nt(1)"}`}},
+		// A prefix: what is missing goes out as one last piece.
+		{"prefix", []string{`{"code":"pri`}},
+		// Only the name was streamed.
+		{"name only", []string{``}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			recorder := httptest.NewRecorder()
+			context, _ := gin.CreateTestContext(recorder)
+			writer := &ChatWriter{stream: true, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: context.Writer}}
+
+			var responses []api.ChatResponse
+			for i, p := range tc.pieces {
+				d := api.ToolCallDelta{Function: api.ToolCallDeltaFunction{Arguments: p}}
+				if i == 0 {
+					d.ID = "call_abc"
+					d.Function.Name = "python_exec"
+				}
+				responses = append(responses, api.ChatResponse{Model: "m", Message: api.Message{ToolCallDeltas: []api.ToolCallDelta{d}}})
+			}
+			responses = append(responses, api.ChatResponse{
+				Model: "m",
+				Message: api.Message{ToolCalls: []api.ToolCall{{
+					ID:       "call_abc",
+					Function: api.ToolCallFunction{Name: "python_exec", Arguments: args},
+				}}},
+				Done:       true,
+				DoneReason: "stop",
+			})
+			writeChatResponses(t, writer, responses...)
+
+			frames := sseDataFrames(recorder.Body.String())
+			finish := frames[len(frames)-2]
+			var finishRaw map[string]any
+			json.Unmarshal([]byte(finish), &finishRaw)
+			if reason := finishRaw["choices"].([]any)[0].(map[string]any)["finish_reason"]; reason != "tool_calls" {
+				t.Errorf("finish_reason = %v, want tool_calls", reason)
+			}
+
+			var got strings.Builder
+			for i, calls := range toolCallPieces(t, frames[:len(frames)-2]) {
+				for _, c := range calls {
+					fn := c["function"].(map[string]any)
+					if i == 0 {
+						if c["id"] != "call_abc" || c["type"] != "function" || fn["name"] != "python_exec" {
+							t.Errorf("first piece = %v, want id, type and name", c)
+						}
+					} else if _, ok := c["id"]; ok {
+						t.Errorf("later piece %d carries an id: %v", i, c)
+					} else if _, ok := fn["name"]; ok {
+						t.Errorf("later piece %d carries a name: %v", i, c)
+					}
+					got.WriteString(fn["arguments"].(string))
+				}
+			}
+			if got.String() != string(whole) {
+				t.Errorf("concatenated pieces = %q, want the call's arguments %q, once", got.String(), whole)
+			}
+		})
+	}
+}
+
+func TestChatWriter_StreamUnclosedToolCallIsNotAToolCallFinish(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	writer := &ChatWriter{stream: true, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: context.Writer}}
+
+	writeChatResponses(t, writer,
+		api.ChatResponse{Model: "m", Message: api.Message{ToolCallDeltas: []api.ToolCallDelta{{
+			ID: "call_abc", Function: api.ToolCallDeltaFunction{Name: "python_exec", Arguments: `{"code":"pri`},
+		}}}},
+		api.ChatResponse{Model: "m", Done: true, DoneReason: "length"},
+	)
+
+	frames := sseDataFrames(recorder.Body.String())
+	var finishRaw map[string]any
+	json.Unmarshal([]byte(frames[len(frames)-2]), &finishRaw)
+	if reason := finishRaw["choices"].([]any)[0].(map[string]any)["finish_reason"]; reason != "length" {
+		t.Errorf("finish_reason = %v, want length", reason)
+	}
+}
+
+func TestDropToolCallDeltas(t *testing.T) {
+	onlyDeltas := api.ChatResponse{Message: api.Message{ToolCallDeltas: []api.ToolCallDelta{{Function: api.ToolCallDeltaFunction{Arguments: "{"}}}}}
+	if !dropToolCallDeltas(&onlyDeltas) || onlyDeltas.Message.ToolCallDeltas != nil {
+		t.Errorf("a response of only deltas should be dropped whole")
+	}
+	withText := api.ChatResponse{Message: api.Message{Content: "hi", ToolCallDeltas: []api.ToolCallDelta{{}}}}
+	if dropToolCallDeltas(&withText) || withText.Message.ToolCallDeltas != nil || withText.Message.Content != "hi" {
+		t.Errorf("a response with text should keep it and lose only the deltas")
+	}
+	last := api.ChatResponse{Done: true, Message: api.Message{ToolCallDeltas: []api.ToolCallDelta{{}}}}
+	if dropToolCallDeltas(&last) {
+		t.Errorf("the final response must never be dropped")
+	}
+}

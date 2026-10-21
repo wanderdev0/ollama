@@ -56,6 +56,9 @@ func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if dropToolCallDeltas(&chatResponse) {
+		return len(data), nil
+	}
 
 	if w.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
@@ -148,6 +151,9 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 	var chatResponse api.ChatResponse
 	if err := json.Unmarshal(data, &chatResponse); err != nil {
 		return 0, err
+	}
+	if dropToolCallDeltas(&chatResponse) {
+		return len(data), nil
 	}
 	w.recordObservedUsage(chatResponse.Metrics)
 

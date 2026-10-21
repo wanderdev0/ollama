@@ -23,6 +23,16 @@ type Parser interface {
 	HasThinkingSupport() bool
 }
 
+// ToolCallDeltaParser is implemented by parsers that can pass on a tool call's
+// arguments while the model is still writing them.
+type ToolCallDeltaParser interface {
+	// ToolCallDeltas returns the pieces the last Add produced. For each index the
+	// arguments concatenate to the JSON of the whole call Add returns when the call
+	// closes, so a client that runs the concatenation runs that call. A call that never
+	// closes produces deltas and no whole call.
+	ToolCallDeltas() []api.ToolCallDelta
+}
+
 type ParserConstructor func() Parser
 
 type ParserRegistry struct {

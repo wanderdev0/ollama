@@ -4638,3 +4638,70 @@ func TestWaitUntilRunningDoesNotCallACancellationATimeout(t *testing.T) {
 		t.Errorf("a real deadline should still read as a timeout, got %v", err)
 	}
 }
+
+func TestLlamaServerChatPassesToolCallDeltas(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			// llama-server's own pieces: the first names the call, the rest append.
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"python_exec","arguments":"{\"code\":\"print("}}]}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1)\"}"}}]}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
+			fmt.Fprintln(w, `data: [DONE]`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	parts := strings.Split(srv.URL, ":")
+	var portInt int
+	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
+
+	runner := &llamaServerRunner{
+		port:    portInt,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+
+	var responses []ChatResponse
+	opts := api.DefaultOptions()
+	err := runner.Chat(t.Context(), ChatRequest{
+		Messages: []api.Message{{Role: "user", Content: "run it"}},
+		Options:  &opts,
+	}, func(cr ChatResponse) {
+		responses = append(responses, cr)
+	})
+	if err != nil {
+		t.Fatalf("Chat error: %v", err)
+	}
+	if len(responses) != 3 {
+		t.Fatalf("got %d responses, want 3", len(responses))
+	}
+
+	var args strings.Builder
+	for _, r := range responses[:2] {
+		if len(r.Message.ToolCallDeltas) != 1 || len(r.Message.ToolCalls) != 0 {
+			t.Fatalf("mid-stream response = %+v, want one delta and no whole call", r.Message)
+		}
+		args.WriteString(r.Message.ToolCallDeltas[0].Function.Arguments)
+	}
+	if first := responses[0].Message.ToolCallDeltas[0]; first.ID != "call_x" || first.Function.Name != "python_exec" {
+		t.Errorf("first delta = %+v, want it to carry the id and the name", first)
+	}
+	if got, want := args.String(), `{"code":"print(1)"}`; got != want {
+		t.Errorf("concatenated arguments = %q, want %q", got, want)
+	}
+
+	final := responses[2]
+	if !final.Done || len(final.Message.ToolCalls) != 1 {
+		t.Fatalf("final response = %+v, want the whole call", final)
+	}
+	if tc := final.Message.ToolCalls[0]; tc.ID != "call_x" || tc.Function.Name != "python_exec" {
+		t.Errorf("whole call = %+v", tc)
+	}
+}

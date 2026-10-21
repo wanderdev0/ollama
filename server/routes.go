@@ -2661,6 +2661,7 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 
 		resp.Message.Content = sbContent.String()
 		resp.Message.Thinking = sbThinking.String()
+		resp.Message.ToolCallDeltas = nil
 		resp.Logprobs = allLogprobs
 
 		if len(toolCalls) > 0 {
@@ -3442,6 +3443,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			// Kept so the callback can mark the generation as having emitted tool calls:
 			// only the parsers below know, and gen.end has to say so.
 			meta := chatMeta(c, req)
+			// A call's id goes out on its first delta, and the whole call must carry the same one.
+			toolCallIDs := map[int]string{}
 			err := r.Completion(ctx, llm.CompletionRequest{
 				Meta:                       meta,
 				Prompt:                     prompt,
@@ -3514,8 +3517,22 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 					res.Message.Content = content
 					res.Message.Thinking = thinking
+					if dp, ok := builtinParser.(parsers.ToolCallDeltaParser); ok {
+						deltas := dp.ToolCallDeltas()
+						for i := range deltas {
+							if _, seen := toolCallIDs[deltas[i].Index]; !seen {
+								toolCallIDs[deltas[i].Index] = toolCallId()
+								deltas[i].ID = toolCallIDs[deltas[i].Index]
+							}
+						}
+						res.Message.ToolCallDeltas = deltas
+					}
 					for i := range toolCalls {
-						toolCalls[i].ID = toolCallId()
+						if id, ok := toolCallIDs[toolCalls[i].Function.Index]; ok {
+							toolCalls[i].ID = id
+						} else {
+							toolCalls[i].ID = toolCallId()
+						}
 					}
 					res.Message.ToolCalls = toolCalls
 
@@ -3527,7 +3544,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 						return
 					}
 
-					if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || r.Done || len(res.Logprobs) > 0 {
+					if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || len(res.Message.ToolCallDeltas) > 0 || r.Done || len(res.Logprobs) > 0 {
 						slog.Log(context.TODO(), logutil.LevelTrace, "builtin parser output", "parser", m.Config.Parser, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
 						ch <- res
 					} else {
