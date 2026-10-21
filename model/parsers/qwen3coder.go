@@ -78,7 +78,7 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 				return "", "", nil, err
 			}
 			toolCall.Function.Index = p.callIndex
-			p.finishToolStream(toolCall)
+			p.finishToolStream(toolCall, event.raw)
 			p.callIndex++
 			toolCalls = append(toolCalls, toolCall)
 		case qwenEventContent:

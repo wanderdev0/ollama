@@ -3,6 +3,7 @@ package parsers
 import (
 	"encoding/json"
 	"math/rand"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -188,21 +189,68 @@ func TestQwen3CoderToolCallDeltas(t *testing.T) {
 }
 
 // A parameter written twice keeps its first position and takes its last value,
-// so what was streamed for its first value cannot be taken back.
-func TestQwen3CoderToolCallDeltasDuplicateParameterDiverges(t *testing.T) {
-	input := "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>\n" +
-		"<parameter=a>\n3\n</parameter>\n</function>\n</tool_call>"
-	p := &Qwen3CoderParser{}
-	p.Init(nil, nil, nil)
-	got := streamChunks(t, p, chunkings(input)["bytes"])
-	if len(got.calls) != 1 {
-		t.Fatalf("got %d calls", len(got.calls))
-	}
-	if want := `{"a":"3","b":"2"}`; argsJSON(t, got.calls[0]) != want {
-		t.Fatalf("final call %s, want %s", argsJSON(t, got.calls[0]), want)
-	}
-	if want := `{"a":"1","b":"2"`; got.args[0] != want {
-		t.Fatalf("deltas join to %s, want %s", got.args[0], want)
+// which is what a JSON parser does with a duplicate key, so the repeat streams as
+// one and the pieces parse to the final call.
+func TestQwen3CoderToolCallDeltasDuplicateParameter(t *testing.T) {
+	tools := []api.Tool{tool("f", map[string]api.ToolProperty{"n": {Type: api.PropertyType{"integer"}}})}
+	for _, tc := range []struct {
+		name, input, final, joined string
+		partial                    bool // the stream stopped, so the join does not parse
+	}{
+		{
+			name: "string",
+			input: "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>\n" +
+				"<parameter=a>\n3\n</parameter>\n</function>\n</tool_call>",
+			final:  `{"a":"3","b":"2"}`,
+			joined: `{"a":"1","b":"2","a":"3"}`,
+		},
+		{
+			name: "typed, repeated last",
+			input: "<tool_call>\n<function=f>\n<parameter=n>\n1\n</parameter>\n<parameter=s>\nx\n</parameter>\n" +
+				"<parameter=n>\n2\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>",
+			final:  `{"n":3,"s":"x"}`,
+			joined: `{"n":1,"s":"x","n":2,"n":3}`,
+		},
+		{
+			// the stream stops at the \r, so the repeat cannot be sent and the pieces
+			// stay short of the final call, as before
+			name: "poisoned first",
+			input: "<tool_call>\n<function=f>\n<parameter=a>\n1\r\n</parameter>\n<parameter=a>\n3\n</parameter>\n" +
+				"</function>\n</tool_call>",
+			final:   `{"a":"3"}`,
+			joined:  `{"a":"1`,
+			partial: true,
+		},
+	} {
+		for how, chunks := range chunkings(tc.input) {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				p := &Qwen3CoderParser{}
+				p.Init(tools, nil, nil)
+				got := streamChunks(t, p, chunks)
+				if len(got.calls) != 1 {
+					t.Fatalf("got %d calls", len(got.calls))
+				}
+				if final := argsJSON(t, got.calls[0]); final != tc.final {
+					t.Fatalf("final call %s, want %s", final, tc.final)
+				}
+				// fed one byte at a time the whole repeat streams; in larger chunks
+				// the call can close before the repeat was sent, and then it goes
+				// out as the final call's bytes
+				if how == "bytes" && got.args[0] != tc.joined {
+					t.Fatalf("deltas join to %s, want %s", got.args[0], tc.joined)
+				}
+				if tc.partial {
+					return
+				}
+				var joined, final any
+				if err := json.Unmarshal([]byte(got.args[0]), &joined); err != nil {
+					t.Fatalf("deltas join to %s: %v", got.args[0], err)
+				}
+				if err := json.Unmarshal([]byte(tc.final), &final); err != nil || !reflect.DeepEqual(joined, final) {
+					t.Fatalf("deltas join to %s, which is not %s", got.args[0], tc.final)
+				}
+			})
+		}
 	}
 }
 

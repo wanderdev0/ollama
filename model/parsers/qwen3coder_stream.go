@@ -3,6 +3,7 @@ package parsers
 import (
 	"encoding/json"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
@@ -16,13 +17,17 @@ import (
 // a prefix of the JSON of the call parseToolCall returns once the call closes,
 // so a client that concatenates the pieces gets that call.
 //
+// The one exception is a parameter written twice. The final call keeps its first
+// position and takes its last value, which is what a JSON parser does with a
+// duplicate key, so the repeat streams as one: {"a":"1","b":"2","a":"3"}. The
+// pieces then join to the same value as the final call in different bytes.
+//
 // The final call stays the XML parse. Where that parse rewrites the text in a way
 // that is awkward to predict, the stream stops (it is poisoned) and the rest of
 // the call goes out as one piece when the call closes:
 //   - a \r, which encoding/xml turns into \n;
 //   - a <name=value> tag or a function/parameter tag inside a value, which
 //     transformToXML turns into an element;
-//   - a parameter seen twice, which keeps its first position and its last value;
 //   - anything other than whitespace between parameters.
 type qwenToolStream struct {
 	emitted  string // the arguments sent so far
@@ -30,9 +35,8 @@ type qwenToolStream struct {
 
 	name   string // empty until <function=name> is complete
 	tool   *api.Tool
-	offset int             // where the raw text after the closed parameters begins
-	closed string          // the JSON of the closed parameters, from the opening brace
-	seen   map[string]bool // the closed parameters
+	offset int    // where the raw text after the closed parameters begins
+	closed string // the JSON of the closed parameters, from the opening brace
 }
 
 var (
@@ -68,8 +72,8 @@ func (p *Qwen3CoderParser) advanceToolStream() {
 }
 
 // finishToolStream emits the rest of a call that has closed and resets the stream
-// for the next one.
-func (p *Qwen3CoderParser) finishToolStream(toolCall api.ToolCall) {
+// for the next one. raw is the call's text between the tool call tags.
+func (p *Qwen3CoderParser) finishToolStream(toolCall api.ToolCall, raw string) {
 	s := p.stream
 	p.stream = qwenToolStream{}
 
@@ -79,6 +83,12 @@ func (p *Qwen3CoderParser) finishToolStream(toolCall api.ToolCall) {
 		return
 	}
 	final := string(b)
+	if s.emitted != "" && !strings.HasPrefix(final, s.emitted) && s.name == toolCall.Function.Name {
+		if rest, ok := s.complete(raw, p.tools, final); ok {
+			p.addToolCallDelta(api.ToolCallDelta{Index: toolCall.Function.Index, Function: api.ToolCallDeltaFunction{Arguments: rest}})
+			return
+		}
+	}
 	switch {
 	case s.emitted == "":
 		p.addToolCallDelta(api.ToolCallDelta{Index: toolCall.Function.Index, Function: api.ToolCallDeltaFunction{Name: toolCall.Function.Name, Arguments: final}})
@@ -87,6 +97,24 @@ func (p *Qwen3CoderParser) finishToolStream(toolCall api.ToolCall) {
 	case len(final) > len(s.emitted):
 		p.addToolCallDelta(api.ToolCallDelta{Index: toolCall.Function.Index, Function: api.ToolCallDeltaFunction{Arguments: final[len(s.emitted):]}})
 	}
+}
+
+// complete returns what finishes the streamed arguments of the closed call raw, when
+// they are a duplicate-key form of final: the bytes differ and the value does not.
+func (s *qwenToolStream) complete(raw string, tools []api.Tool, final string) (string, bool) {
+	if s.poisoned {
+		return "", false
+	}
+	args, poisoned := s.update(raw, tools)
+	if poisoned || !strings.HasPrefix(args, s.emitted) {
+		return "", false
+	}
+	args += "}"
+	var got, want any
+	if json.Unmarshal([]byte(args), &got) != nil || json.Unmarshal([]byte(final), &want) != nil || !reflect.DeepEqual(got, want) {
+		return "", false
+	}
+	return args[len(s.emitted):], true
 }
 
 // addToolCallDelta appends a delta, merging it into the last one when both are
@@ -116,7 +144,6 @@ func (s *qwenToolStream) update(raw string, tools []api.Tool) (args string, pois
 		s.tool = findQwenTool(tools, s.name)
 		s.offset = m[1]
 		s.closed = "{"
-		s.seen = map[string]bool{}
 	}
 
 	for {
@@ -129,11 +156,8 @@ func (s *qwenToolStream) update(raw string, tools []api.Tool) (args string, pois
 			return s.closed, !waiting
 		}
 		key := trimmed[m[2]:m[3]]
-		if s.seen[key] {
-			return "", true
-		}
 		sep := ""
-		if len(s.seen) > 0 {
+		if s.closed != "{" {
 			sep = ","
 		}
 		valueStart := s.offset + len(rest) - len(trimmed) + m[1]
@@ -155,7 +179,6 @@ func (s *qwenToolStream) update(raw string, tools []api.Tool) (args string, pois
 		}
 		keyPart, valuePart := qwenArgumentJSON(key, parseValue(v[:end], paramType))
 		s.closed += sep + keyPart + valuePart
-		s.seen[key] = true
 		s.offset = valueStart + end + len(qwenParameterCloseTag)
 	}
 }
