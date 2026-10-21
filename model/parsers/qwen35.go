@@ -28,6 +28,7 @@ const (
 // content (including XML tool calls) to Qwen3CoderParser.
 type Qwen35Parser struct {
 	toolParser Qwen3CoderParser
+	deltas     []api.ToolCallDelta
 
 	state  qwen35ParserState
 	buffer strings.Builder
@@ -96,6 +97,7 @@ func (qwen35EventThinkingContent) isQwen35Event() {}
 
 func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
+	p.deltas = nil
 	events := p.parseEvents()
 
 	var contentSb strings.Builder
@@ -110,12 +112,24 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 			}
 			contentSb.WriteString(parsedContent)
 			calls = append(calls, parsedCalls...)
+			for _, d := range p.toolParser.ToolCallDeltas() {
+				if n := len(p.deltas); n > 0 && p.deltas[n-1].Index == d.Index {
+					p.deltas[n-1].Function.Arguments += d.Function.Arguments
+				} else {
+					p.deltas = append(p.deltas, d)
+				}
+			}
 		case qwen35EventThinkingContent:
 			thinkingSb.WriteString(event.content)
 		}
 	}
 
 	return contentSb.String(), thinkingSb.String(), calls, nil
+}
+
+// ToolCallDeltas returns the pieces of tool-call arguments the last Add produced.
+func (p *Qwen35Parser) ToolCallDeltas() []api.ToolCallDelta {
+	return p.deltas
 }
 
 func (p *Qwen35Parser) parseEvents() []qwen35Event {

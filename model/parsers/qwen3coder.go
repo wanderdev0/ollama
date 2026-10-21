@@ -33,6 +33,9 @@ type Qwen3CoderParser struct {
 	acc       strings.Builder
 	tools     []api.Tool
 	callIndex int
+
+	stream qwenToolStream
+	deltas []api.ToolCallDelta
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -53,11 +56,14 @@ func (p *Qwen3CoderParser) PreservedTokens() []string {
 func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.callIndex = 0
+	p.stream = qwenToolStream{}
+	p.deltas = nil
 	return tools // Qwen doesn't modify tools
 }
 
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.acc.WriteString(s)
+	p.deltas = nil
 
 	events := p.parseEvents()
 
@@ -72,6 +78,7 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 				return "", "", nil, err
 			}
 			toolCall.Function.Index = p.callIndex
+			p.finishToolStream(toolCall, event.raw)
 			p.callIndex++
 			toolCalls = append(toolCalls, toolCall)
 		case qwenEventContent:
@@ -80,6 +87,10 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 			// `qwenEvent`s for more details
 			sb.WriteString(event.content)
 		}
+	}
+
+	if p.state == qwenParserState_CollectingToolContent {
+		p.advanceToolStream()
 	}
 
 	return sb.String(), "", toolCalls, nil
@@ -241,36 +252,46 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 		Name: functionCall.Name,
 	}
 
-	// Find the matching tool to get parameter types
-	var matchedTool *api.Tool
-	for i := range tools {
-		if tools[i].Function.Name == functionCall.Name {
-			matchedTool = &tools[i]
-			break
-		}
-	}
+	matchedTool := findQwenTool(tools, functionCall.Name)
 
 	toolCall.Function.Arguments = api.NewToolCallFunctionArguments()
 	for _, parameter := range functionCall.Parameters {
-		// Look up the parameter type if we found the tool
-		var paramType api.PropertyType
-		if matchedTool != nil && matchedTool.Function.Parameters.Properties != nil {
-			if prop, ok := matchedTool.Function.Parameters.Properties.Get(parameter.Name); ok {
-				// Handle anyOf by collecting all types from the union
-				if len(prop.AnyOf) > 0 {
-					for _, anyOfProp := range prop.AnyOf {
-						paramType = append(paramType, anyOfProp.Type...)
-					}
-				} else {
-					paramType = prop.Type
-				}
-			}
-		}
-
+		paramType := qwenParamType(matchedTool, parameter.Name)
 		toolCall.Function.Arguments.Set(parameter.Name, parseValue(parameter.Value, paramType))
 	}
 
 	return toolCall, nil
+}
+
+// findQwenTool returns the tool called name, or nil when there is none.
+func findQwenTool(tools []api.Tool, name string) *api.Tool {
+	for i := range tools {
+		if tools[i].Function.Name == name {
+			return &tools[i]
+		}
+	}
+	return nil
+}
+
+// qwenParamType returns the declared type of a tool's parameter, or nil when the
+// tool or parameter is unknown.
+func qwenParamType(tool *api.Tool, name string) api.PropertyType {
+	if tool == nil || tool.Function.Parameters.Properties == nil {
+		return nil
+	}
+	prop, ok := tool.Function.Parameters.Properties.Get(name)
+	if !ok {
+		return nil
+	}
+	// Handle anyOf by collecting all types from the union
+	if len(prop.AnyOf) > 0 {
+		var paramType api.PropertyType
+		for _, anyOfProp := range prop.AnyOf {
+			paramType = append(paramType, anyOfProp.Type...)
+		}
+		return paramType
+	}
+	return prop.Type
 }
 
 // parseValue converts a raw string value to the appropriate type based on the parameter type specification.

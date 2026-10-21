@@ -330,7 +330,7 @@ func TestToToolCallsPreservesIDs(t *testing.T) {
 			Type:  "function",
 			Index: 2,
 			Function: struct {
-				Name      string `json:"name"`
+				Name      string `json:"name,omitempty"`
 				Arguments string `json:"arguments"`
 			}{
 				Name:      "get_weather",
@@ -342,7 +342,7 @@ func TestToToolCallsPreservesIDs(t *testing.T) {
 			Type:  "function",
 			Index: 7,
 			Function: struct {
-				Name      string `json:"name"`
+				Name      string `json:"name,omitempty"`
 				Arguments string `json:"arguments"`
 			}{
 				Name:      "get_time",

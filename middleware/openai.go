@@ -34,6 +34,8 @@ type ChatWriter struct {
 	id             string
 	toolCallSent   bool
 	firstChunkSent bool
+	// streamedArgs holds, by index, the argument pieces sent for calls the model streamed.
+	streamedArgs map[int]*strings.Builder
 	// proto sends the stream as length-delimited protobuf instead of SSE JSON, when the
 	// client asked for it in Accept. See protostream.go.
 	proto bool
@@ -113,7 +115,13 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 		// so don't emit an empty content chunk for it. If this is the stream's
 		// first response, fall through so a wholly empty completion still opens
 		// with a role chunk.
+		w.foldStreamedToolCalls(&chatResponse)
+		if len(chatResponse.Message.ToolCalls) > 0 {
+			w.toolCallSent = true
+		}
+
 		isEmptyTrailer := chatResponse.Done && w.firstChunkSent &&
+			len(chatResponse.Message.ToolCallDeltas) == 0 &&
 			chatResponse.Message.Content == "" &&
 			chatResponse.Message.Thinking == "" &&
 			len(chatResponse.Message.ToolCalls) == 0 &&
@@ -131,10 +139,6 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 				running = &u
 			}
 			for _, c := range chunks {
-				if !w.toolCallSent && len(c.Choices) > 0 && len(c.Choices[0].Delta.ToolCalls) > 0 {
-					w.toolCallSent = true
-				}
-
 				if w.proto {
 					// The fields JSON repeats on every chunk go out once, ahead of the
 					// first delta, and each token after that costs only itself.
@@ -239,6 +243,62 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 	}
 
 	return len(data), nil
+}
+
+// dropToolCallDeltas takes out the tool call pieces, for a writer whose format has no
+// way to send them: the whole call still arrives when it closes. It reports whether
+// the pieces were all the response carried, so the writer can skip it.
+func dropToolCallDeltas(r *api.ChatResponse) bool {
+	if len(r.Message.ToolCallDeltas) == 0 {
+		return false
+	}
+	r.Message.ToolCallDeltas = nil
+	return !r.Done && r.Message.Content == "" && r.Message.Thinking == "" &&
+		len(r.Message.ToolCalls) == 0 && len(r.Logprobs) == 0
+}
+
+// foldStreamedToolCalls keeps a streamed call from arriving twice. In this stream a
+// call's pieces are the call: a client concatenates them by index and runs the result,
+// so the whole call the chat handler sends when it closes is taken out of the response
+// rather than appended a second time. When the pieces sent so far are a prefix of the
+// whole call's arguments, whatever the whole call adds goes out as one last piece. A
+// call closed by its whole form still counts for finish_reason; one that never closed
+// does not.
+func (w *ChatWriter) foldStreamedToolCalls(r *api.ChatResponse) {
+	for _, d := range r.Message.ToolCallDeltas {
+		if w.streamedArgs == nil {
+			w.streamedArgs = map[int]*strings.Builder{}
+		}
+		sb, ok := w.streamedArgs[d.Index]
+		if !ok {
+			sb = &strings.Builder{}
+			w.streamedArgs[d.Index] = sb
+		}
+		sb.WriteString(d.Function.Arguments)
+	}
+
+	var kept []api.ToolCall
+	for _, tc := range r.Message.ToolCalls {
+		sb, ok := w.streamedArgs[tc.Function.Index]
+		if !ok {
+			kept = append(kept, tc)
+			continue
+		}
+		w.toolCallSent = true
+		args, err := json.Marshal(tc.Function.Arguments)
+		if err != nil {
+			continue
+		}
+		if sent := sb.String(); len(args) > len(sent) && strings.HasPrefix(string(args), sent) {
+			rest := string(args[len(sent):])
+			r.Message.ToolCallDeltas = append(r.Message.ToolCallDeltas, api.ToolCallDelta{
+				Index:    tc.Function.Index,
+				Function: api.ToolCallDeltaFunction{Arguments: rest},
+			})
+			sb.WriteString(rest)
+		}
+	}
+	r.Message.ToolCalls = kept
 }
 
 func (w *ChatWriter) Write(data []byte) (int, error) {
@@ -591,6 +651,9 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	if err := json.Unmarshal(data, &chatResponse); err != nil {
 		return 0, err
 	}
+	if dropToolCallDeltas(&chatResponse) {
+		return len(data), nil
+	}
 
 	if w.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
@@ -682,6 +745,9 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	var response api.ChatResponse
 	if err := json.Unmarshal(data, &response); err != nil {
 		return 0, err
+	}
+	if dropToolCallDeltas(&response) {
+		return len(data), nil
 	}
 	if w.inner.stream {
 		w.buffered = append(w.buffered, response)
