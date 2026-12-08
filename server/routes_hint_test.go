@@ -8,7 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/ggml"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 )
 
@@ -56,7 +56,7 @@ func TestNativeChatPassesTheHintToTheRunner(t *testing.T) {
 		},
 	}
 	s := newServerWithMockRunner(t, &mock)
-	createMinimalGGUFModel(t, s, "native-hinted", ggml.KV{"tokenizer.chat_template": "{{ messages[0]['content'] }}"}, "", nil)
+	createMinimalGGUFModel(t, s, "native-hinted", gguftest.KV{"tokenizer.chat_template": "{{ messages[0]['content'] }}"}, "", nil)
 
 	stream := false
 	w := createRequest(t, s.ChatHandler, api.ChatRequest{
@@ -88,7 +88,7 @@ func TestGenerateHandlerPassesTheHintToTheRunner(t *testing.T) {
 		},
 	}
 	s := newServerWithMockRunner(t, &mock)
-	createMinimalGGUFModel(t, s, "gen-hinted", ggml.KV{}, "{{ .Prompt }}", nil)
+	createMinimalGGUFModel(t, s, "gen-hinted", gguftest.KV{}, "{{ .Prompt }}", nil)
 
 	stream := false
 	w := createRequest(t, s.GenerateHandler, api.GenerateRequest{

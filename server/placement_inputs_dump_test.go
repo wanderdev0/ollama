@@ -33,7 +33,7 @@ func TestDumpPlacementInputs(t *testing.T) {
 		}
 		// 1024, as the scheduler loads it (sched.go). 0 skips arrays, and then every per-layer
 		// value -- head counts, sliding-window patterns -- reads as absent.
-		f, err := llm.LoadModel(m.ModelPath, 1024)
+		f, err := llm.LoadModel(m.ModelPath, 1024, m.ModelShardPaths...)
 		if err != nil {
 			out["error"] = err.Error()
 			emitPlacementInputs(out)

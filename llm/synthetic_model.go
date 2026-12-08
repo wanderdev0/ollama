@@ -6,7 +6,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
 
 // SyntheticModel is the shape of a llama-architecture model whose weights are all zero. It
@@ -41,40 +42,51 @@ func syntheticVocab() (tokens []string, scores []float32, types []int32) {
 	return tokens, make([]float32, n), types
 }
 
-// zeros writes nothing, which leaves the tensor's data as a hole in a sparse file.
-type zeros struct{}
+// hole is n bytes of tensor data that are skipped rather than written, which leaves them as a
+// hole in a sparse file. The writer must be a seeker (the *os.File Write is given); the file is
+// extended over a trailing hole by Write, since seeking past the end does not lengthen it.
+type hole struct{ n int64 }
 
-func (zeros) WriteTo(io.Writer) (int64, error) { return 0, nil }
+func (h hole) WriteTo(w io.Writer) (int64, error) {
+	s, ok := w.(io.Seeker)
+	if !ok {
+		return 0, fmt.Errorf("synthetic model: cannot leave a hole in a %T", w)
+	}
+	if _, err := s.Seek(h.n, io.SeekCurrent); err != nil {
+		return 0, err
+	}
+	return h.n, nil
+}
 
-func (m SyntheticModel) tensors() []*ggml.Tensor {
+func (m SyntheticModel) tensors() []*gguftest.Tensor {
 	n := uint64(m.Embedding)
 	ff := n * 7 / 2
 	kv := n / 4 // head size 128, one KV head per four query heads
 	const vocab = 512
-	q4 := uint32(ggml.TensorTypeQ4_K)
-	f32 := uint32(ggml.TensorTypeF32)
+	q4 := gguf.TensorTypeQ4_K
+	f32 := gguf.TensorTypeF32
 
-	ts := []*ggml.Tensor{
-		{Name: "token_embd.weight", Kind: q4, Shape: []uint64{n, vocab}},
-		{Name: "output_norm.weight", Kind: f32, Shape: []uint64{n}},
-		{Name: "output.weight", Kind: q4, Shape: []uint64{n, vocab}},
+	ts := []*gguftest.Tensor{
+		{Name: "token_embd.weight", Type: q4, Shape: []uint64{n, vocab}},
+		{Name: "output_norm.weight", Type: f32, Shape: []uint64{n}},
+		{Name: "output.weight", Type: q4, Shape: []uint64{n, vocab}},
 	}
 	for i := range m.Layers {
 		p := fmt.Sprintf("blk.%d.", i)
 		ts = append(ts,
-			&ggml.Tensor{Name: p + "attn_norm.weight", Kind: f32, Shape: []uint64{n}},
-			&ggml.Tensor{Name: p + "attn_q.weight", Kind: q4, Shape: []uint64{n, n}},
-			&ggml.Tensor{Name: p + "attn_k.weight", Kind: q4, Shape: []uint64{n, kv}},
-			&ggml.Tensor{Name: p + "attn_v.weight", Kind: q4, Shape: []uint64{n, kv}},
-			&ggml.Tensor{Name: p + "attn_output.weight", Kind: q4, Shape: []uint64{n, n}},
-			&ggml.Tensor{Name: p + "ffn_norm.weight", Kind: f32, Shape: []uint64{n}},
-			&ggml.Tensor{Name: p + "ffn_gate.weight", Kind: q4, Shape: []uint64{n, ff}},
-			&ggml.Tensor{Name: p + "ffn_up.weight", Kind: q4, Shape: []uint64{n, ff}},
-			&ggml.Tensor{Name: p + "ffn_down.weight", Kind: q4, Shape: []uint64{ff, n}},
+			&gguftest.Tensor{Name: p + "attn_norm.weight", Type: f32, Shape: []uint64{n}},
+			&gguftest.Tensor{Name: p + "attn_q.weight", Type: q4, Shape: []uint64{n, n}},
+			&gguftest.Tensor{Name: p + "attn_k.weight", Type: q4, Shape: []uint64{n, kv}},
+			&gguftest.Tensor{Name: p + "attn_v.weight", Type: q4, Shape: []uint64{n, kv}},
+			&gguftest.Tensor{Name: p + "attn_output.weight", Type: q4, Shape: []uint64{n, n}},
+			&gguftest.Tensor{Name: p + "ffn_norm.weight", Type: f32, Shape: []uint64{n}},
+			&gguftest.Tensor{Name: p + "ffn_gate.weight", Type: q4, Shape: []uint64{n, ff}},
+			&gguftest.Tensor{Name: p + "ffn_up.weight", Type: q4, Shape: []uint64{n, ff}},
+			&gguftest.Tensor{Name: p + "ffn_down.weight", Type: q4, Shape: []uint64{ff, n}},
 		)
 	}
 	for _, t := range ts {
-		t.WriterTo = zeros{}
+		t.WriterTo = hole{int64(t.Size())}
 	}
 	return ts
 }
@@ -101,7 +113,7 @@ func (m SyntheticModel) Write(path string) error {
 	}
 	tokens, scores, types := syntheticVocab()
 	n := uint32(m.Embedding)
-	kv := ggml.KV{
+	kv := gguftest.KV{
 		"general.architecture":                   "llama",
 		"general.name":                           fmt.Sprintf("synthetic-%dx%d", m.Layers, m.Embedding),
 		"llama.context_length":                   uint32(8192),
@@ -127,24 +139,18 @@ func (m SyntheticModel) Write(path string) error {
 		return fmt.Errorf("synthetic model: the filesystem at %s cannot hold sparse files, so the model would take its full size on disk: %w", filepath.Dir(path), err)
 	}
 	ts := m.tensors()
-	if err := ggml.WriteGGUF(f, kv, ts); err != nil {
+	if err := gguftest.Write(f, kv, ts); err != nil {
 		return err
 	}
 
-	// WriteGGUF wrote the header and nothing of the data, and left ts sorted with their
-	// offsets set. Extending the file to where the last tensor ends makes the data region a
-	// hole that reads as zeros.
-	header, err := f.Seek(0, io.SeekCurrent)
+	// Write wrote the header and skipped over the data, so the position is where the last
+	// tensor ends. Extending the file to there makes the data region a hole that reads as
+	// zeros; seeking alone does not lengthen a file.
+	end, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
 	}
-	const alignment = 32
-	header += (alignment - header%alignment) % alignment
-	var end uint64
-	for _, t := range ts {
-		end = max(end, t.Offset+t.Size())
-	}
-	if err := f.Truncate(header + int64(end)); err != nil {
+	if err := f.Truncate(end); err != nil {
 		return err
 	}
 	// A filesystem that does not keep holes allocates the whole length. Refuse rather than fill
@@ -152,7 +158,7 @@ func (m SyntheticModel) Write(path string) error {
 	if used, ok := allocatedBytes(path); ok && used > sparseLimit {
 		f.Close()
 		os.Remove(path)
-		return fmt.Errorf("synthetic model: the filesystem at %s does not keep holes (%d bytes allocated for a %d-byte file), so it cannot be used", filepath.Dir(path), used, header+int64(end))
+		return fmt.Errorf("synthetic model: the filesystem at %s does not keep holes (%d bytes allocated for a %d-byte file), so it cannot be used", filepath.Dir(path), used, end)
 	}
 	return nil
 }

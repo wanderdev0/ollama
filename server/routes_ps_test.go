@@ -46,8 +46,7 @@ func TestPsHandlerReportsDevicesForSplitModel(t *testing.T) {
 	dev0 := ml.DeviceID{ID: "0", Library: "CUDA"}
 	dev1 := ml.DeviceID{ID: "1", Library: "CUDA"}
 
-	got, _ := psResponse(t, &runnerRef{
-		model:     &Model{ShortName: "llama3:70b"},
+	got, _ := psResponse(t, withModel(&runnerRef{
 		gpus:      []ml.DeviceID{dev0, dev1},
 		totalSize: 42 * format.GigaByte,
 		vramSize:  40 * format.GigaByte,
@@ -56,7 +55,7 @@ func TestPsHandlerReportsDevicesForSplitModel(t *testing.T) {
 			dev0: 25 * format.GigaByte,
 			dev1: 15 * format.GigaByte,
 		}, total: 42 * format.GigaByte, gpuTotal: 40 * format.GigaByte},
-	})
+	}, &Model{ShortName: "llama3:70b"}))
 
 	if len(got.Models) != 1 {
 		t.Fatalf("expected 1 model, got %d", len(got.Models))
@@ -92,11 +91,10 @@ func TestPsHandlerReportsDevicesForSplitModel(t *testing.T) {
 // A CPU-resident model has no devices, and the field is omitted rather than
 // serialised as null.
 func TestPsHandlerOmitsDevicesOnCPU(t *testing.T) {
-	got, raw := psResponse(t, &runnerRef{
-		model:     &Model{ShortName: "smol:1b"},
+	got, raw := psResponse(t, withModel(&runnerRef{
 		totalSize: 2 * format.GigaByte,
 		expiresAt: time.Now().Add(5 * time.Minute),
-	})
+	}, &Model{ShortName: "smol:1b"}))
 
 	if len(got.Models[0].GPUs) != 0 {
 		t.Errorf("expected no devices, got %+v", got.Models[0].GPUs)
@@ -160,8 +158,7 @@ func TestPsHandlerReportsMemoryBreakdown(t *testing.T) {
 		Weights: 32 * format.GigaByte, KVCache: 6 * format.GigaByte, Compute: 2 * format.GigaByte,
 	}
 
-	got, body := psResponse(t, &runnerRef{
-		model:     &Model{ShortName: "llama3:70b"},
+	got, body := psResponse(t, withModel(&runnerRef{
 		gpus:      []ml.DeviceID{dev0, dev1},
 		totalSize: 40 * format.GigaByte,
 		vramSize:  40 * format.GigaByte,
@@ -175,7 +172,7 @@ func TestPsHandlerReportsMemoryBreakdown(t *testing.T) {
 			memVRAM: total, memByGPU: perGPU,
 			weightsOnDisk: 38 * format.GigaByte,
 		},
-	})
+	}, &Model{ShortName: "llama3:70b"}))
 
 	if len(got.Models) != 1 {
 		t.Fatalf("expected 1 model, got %d", len(got.Models))
@@ -246,8 +243,7 @@ func TestPsHandlerReportsALoadInFlight(t *testing.T) {
 // reads as two copies of it, and a panel drawing per-model bands would draw it twice.
 func TestPsHandlerDoesNotDuplicateALoadingModel(t *testing.T) {
 	dev := ml.DeviceID{ID: "0", Library: "CUDA"}
-	runner := &runnerRef{
-		model:     &Model{ShortName: "qwen3:235b"},
+	runner := withModel(&runnerRef{
 		gpus:      []ml.DeviceID{dev},
 		totalSize: 40 * format.GigaByte,
 		vramSize:  40 * format.GigaByte,
@@ -256,7 +252,7 @@ func TestPsHandlerDoesNotDuplicateALoadingModel(t *testing.T) {
 			vram:  map[ml.DeviceID]uint64{dev: 40 * format.GigaByte},
 			total: 40 * format.GigaByte, gpuTotal: 40 * format.GigaByte,
 		},
-	}
+	}, &Model{ShortName: "qwen3:235b"})
 	s := &Server{sched: &Scheduler{loaded: map[string]*runnerRef{"m": runner}}}
 	s.sched.setLoadingModel("qwen3:235b")
 
@@ -275,11 +271,10 @@ func TestPsHandlerDoesNotDuplicateALoadingModel(t *testing.T) {
 // the memory, which was sized for 12544.
 func TestPsHandlerReportsTheGrantedContext(t *testing.T) {
 	runner := func(granted int) *runnerRef {
-		return &runnerRef{
-			model:     &Model{ShortName: "granite4.1:3b"},
+		return withModel(&runnerRef{
 			expiresAt: time.Now().Add(5 * time.Minute),
 			llama:     &fakeRunner{grantedSeq: granted, grantedTotal: granted}, // ContextLength() is 4096
-		}
+		}, &Model{ShortName: "granite4.1:3b"})
 	}
 
 	got, _ := psResponse(t, runner(12544))

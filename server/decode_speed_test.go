@@ -2,7 +2,6 @@ package server
 
 import (
 	"database/sql"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,7 +9,8 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -128,38 +128,32 @@ func TestPredictedEvalMsBasis(t *testing.T) {
 }
 
 func TestActiveWeightsFraction(t *testing.T) {
-	write := func(kv ggml.KV) *ggml.GGML {
+	write := func(kv gguftest.KV) *gguf.Model {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "m.gguf")
 		f, err := os.Create(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ts := []*ggml.Tensor{
-			{Name: "token_embd.weight", Kind: uint32(ggml.TensorTypeF32), Shape: []uint64{64, 64}, WriterTo: zeroTensor{}},
-			{Name: "blk.0.attn_q.weight", Kind: uint32(ggml.TensorTypeF32), Shape: []uint64{64, 64}, WriterTo: zeroTensor{}},
-			{Name: "blk.0.ffn_up_exps.weight", Kind: uint32(ggml.TensorTypeF32), Shape: []uint64{64, 64, 4}, WriterTo: zeroTensor{}},
+		ts := []*gguftest.Tensor{
+			{Name: "token_embd.weight", Type: gguf.TensorTypeF32, Shape: []uint64{64, 64}},
+			{Name: "blk.0.attn_q.weight", Type: gguf.TensorTypeF32, Shape: []uint64{64, 64}},
+			{Name: "blk.0.ffn_up_exps.weight", Type: gguf.TensorTypeF32, Shape: []uint64{64, 64, 4}},
 		}
-		if err := ggml.WriteGGUF(f, kv, ts); err != nil {
-			t.Fatal(err)
-		}
-		// The tensors wrote nothing; extend the file so their data regions exist, as a hole.
-		if err := f.Truncate(1 << 20); err != nil {
+		if err := gguftest.Write(f, kv, ts); err != nil {
 			t.Fatal(err)
 		}
 		f.Close()
-		r, _ := os.Open(path)
-		defer r.Close()
-		g, err := ggml.Decode(r, -1)
+		g, err := gguf.ReadModel(path, -1)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return g
 	}
-	moe := write(ggml.KV{"general.architecture": "test", "test.expert_count": uint32(4), "test.expert_used_count": uint32(1)})
+	moe := write(gguftest.KV{"general.architecture": "test", "test.expert_count": uint32(4), "test.expert_used_count": uint32(1)})
 	// attn 1 unit, experts 4 units of which 1 is read; the embedding counts on neither side.
 	near(t, "moe", activeWeightsFraction(moe), 2.0/5.0, 1e-9)
-	dense := write(ggml.KV{"general.architecture": "test"})
+	dense := write(gguftest.KV{"general.architecture": "test"})
 	near(t, "dense", activeWeightsFraction(dense), 1, 0)
 }
 
@@ -171,10 +165,6 @@ const firstUsageSchema = `CREATE TABLE generations (id INTEGER PRIMARY KEY, at_m
 	req_num_ctx INTEGER, req_num_gpu INTEGER, req_num_predict INTEGER, req_keep_alive_s INTEGER, client TEXT,
 	devices TEXT, num_ctx INTEGER, num_batch INTEGER, split TEXT);
 `
-
-type zeroTensor struct{}
-
-func (zeroTensor) WriteTo(io.Writer) (int64, error) { return 0, nil }
 
 // A database from before the prediction existed gains its columns, keeps its rows, and records
 // the prediction from then on.

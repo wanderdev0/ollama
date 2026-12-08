@@ -369,6 +369,8 @@ message ModelDetails {
   optional string quantization_level = 6;
   int32 context_length = 7;
   int32 embedding_length = 8;
+  // Which runner serves the model (upstream, 2026-12). Absent on a manifest that predates it.
+  string runner = 9;
 }
 
 // Which layers landed on which device. Absent unless the server was started with
@@ -432,6 +434,9 @@ message ProcessModelResponse {
   // as long as the model is resident: `size` minus `size_vram` says how much went to the
   // host, and this says what did.
   optional MemoryBreakdown memory_host = 18;
+  // The engine serving the model, e.g. "llama.cpp" or "mlx" (upstream, 2026-12). Absent for a
+  // row still loading.
+  string runner = 19;
 }
 
 // The /api/ps body, byte-identical to what that endpoint serves.

@@ -1,13 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -65,6 +68,9 @@ type GenerateRequest struct {
 	// the library at https://ollama.com/library
 	Model string `json:"model"`
 
+	// Runner selects a runner variant from a manifest list.
+	Runner string `json:"runner,omitempty"`
+
 	// Prompt is the textual prompt to send to the model.
 	Prompt string `json:"prompt"`
 
@@ -103,9 +109,9 @@ type GenerateRequest struct {
 	Options map[string]any `json:"options"`
 
 	// Think controls whether thinking/reasoning models will think before
-	// responding. Can be a boolean (true/false) or a string ("high", "medium", "low")
-	// for supported models. Needs to be a pointer so we can distinguish between false
-	// (request that thinking _not_ be used) and unset (use the old behavior
+	// responding. Can be a boolean (true/false) or a model-defined thinking level.
+	// Needs to be a pointer so we can distinguish between false (request that
+	// thinking _not_ be used) and unset (use the old behavior
 	// before this option was introduced)
 	Think *ThinkValue `json:"think,omitempty"`
 
@@ -137,6 +143,9 @@ type ChatRequest struct {
 	// Model is the model name, as in [GenerateRequest].
 	Model string `json:"model"`
 
+	// Runner selects a runner variant from a manifest list.
+	Runner string `json:"runner,omitempty"`
+
 	// Messages is the messages of the chat - can be used to keep a chat memory.
 	Messages []Message `json:"messages"`
 
@@ -157,8 +166,7 @@ type ChatRequest struct {
 	Options map[string]any `json:"options"`
 
 	// Think controls whether thinking/reasoning models will think before
-	// responding. Can be a boolean (true/false) or a string ("high", "medium", "low")
-	// for supported models.
+	// responding. Can be a boolean (true/false) or a model-defined thinking level.
 	Think *ThinkValue `json:"think,omitempty"`
 
 	// Truncate is a boolean that, when set to true, truncates the chat history messages
@@ -634,6 +642,30 @@ type ToolProperty struct {
 	Enum        []any              `json:"enum,omitempty"`
 	Properties  *ToolPropertiesMap `json:"properties,omitempty"`
 	Required    []string           `json:"required,omitempty"`
+
+	Extra map[string]any `json:"-"`
+}
+
+var toolPropertyKeys = []string{"anyOf", "type", "items", "description", "enum", "properties", "required"}
+
+func (tp *ToolProperty) UnmarshalJSON(data []byte) error {
+	type plain ToolProperty
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := unmodeledSchemaKeys(data, toolPropertyKeys)
+	if err != nil {
+		return err
+	}
+	p.Extra = extra
+	*tp = ToolProperty(p)
+	return nil
+}
+
+func (tp ToolProperty) MarshalJSON() ([]byte, error) {
+	type plain ToolProperty
+	return marshalWithExtra(plain(tp), tp.Extra, toolPropertyKeys)
 }
 
 // ToTypeScriptType converts a ToolProperty to a TypeScript type string
@@ -687,6 +719,100 @@ type ToolFunctionParameters struct {
 	Items      any                `json:"items,omitempty"`
 	Required   []string           `json:"required,omitempty"`
 	Properties *ToolPropertiesMap `json:"properties"`
+
+	Extra map[string]any `json:"-"`
+}
+
+var toolFunctionParametersKeys = []string{"type", "$defs", "items", "required", "properties"}
+
+func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
+	type plain ToolFunctionParameters
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := unmodeledSchemaKeys(data, toolFunctionParametersKeys)
+	if err != nil {
+		return err
+	}
+	p.Extra = extra
+	*t = ToolFunctionParameters(p)
+	return nil
+}
+
+func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
+	type plain ToolFunctionParameters
+	return marshalWithExtra(plain(t), t.Extra, toolFunctionParametersKeys)
+}
+
+// TODO(jberg5): once go.mod is on Go 1.27, replace isModeledKey,
+// unmodeledSchemaKeys and marshalWithExtra with an encoding/json/v2
+// `json:",embed"` jsontext.Value field, which also keeps the client's key order.
+func isModeledKey(key string, known []string) bool {
+	return slices.ContainsFunc(known, func(k string) bool { return strings.EqualFold(k, key) })
+}
+
+func unmodeledSchemaKeys(data []byte, known []string) (map[string]any, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	var extra map[string]any
+	for k, v := range raw {
+		if isModeledKey(k, known) {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber()
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		if extra == nil {
+			extra = make(map[string]any)
+		}
+		extra[k] = val
+	}
+	return extra, nil
+}
+
+func marshalWithExtra(v any, extra map[string]any, known []string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	out := bytes.TrimRight(buf.Bytes(), "\n")
+	if len(extra) == 0 {
+		return out, nil
+	}
+	if len(out) < 2 || out[len(out)-1] != '}' {
+		return nil, fmt.Errorf("marshalWithExtra: %T did not marshal to a JSON object", v)
+	}
+	res := bytes.NewBuffer(append([]byte(nil), out[:len(out)-1]...))
+	empty := len(out) == 2
+	for _, k := range slices.Sorted(maps.Keys(extra)) {
+		if isModeledKey(k, known) {
+			continue
+		}
+		var vb bytes.Buffer
+		ve := json.NewEncoder(&vb)
+		ve.SetEscapeHTML(false)
+		if err := ve.Encode(extra[k]); err != nil {
+			return nil, fmt.Errorf("marshal schema keyword %q: %w", k, err)
+		}
+		kb, _ := json.Marshal(k)
+		if !empty {
+			res.WriteByte(',')
+		}
+		empty = false
+		res.Write(kb)
+		res.WriteByte(':')
+		res.Write(bytes.TrimRight(vb.Bytes(), "\n"))
+	}
+	res.WriteByte('}')
+	return res.Bytes(), nil
 }
 
 func (t *ToolFunctionParameters) String() string {
@@ -787,7 +913,7 @@ type Options struct {
 	TopK             int      `json:"top_k,omitempty"`
 	TopP             float32  `json:"top_p,omitempty"`
 	MinP             float32  `json:"min_p,omitempty"`
-	TypicalP         float32  `json:"typical_p,omitempty"`
+	TypicalP         float32  `json:"typical_p,omitempty"` // Deprecated: rejected as a model parameter; still accepted per request with a warning
 	RepeatLastN      int      `json:"repeat_last_n,omitempty"`
 	Temperature      float32  `json:"temperature,omitempty"`
 	RepeatPenalty    float32  `json:"repeat_penalty,omitempty"`
@@ -807,12 +933,62 @@ type Runner struct {
 	DraftNumPredict int   `json:"draft_num_predict,omitempty"`
 }
 
+// SystemOneRequest is the request passed to [Client.SystemOne]. It asks a
+// decision model typed questions about a state.
+type SystemOneRequest struct {
+	Model     string              `json:"model"`
+	Runner    string              `json:"runner,omitempty"`
+	State     json.RawMessage     `json:"state"`
+	Images    []ImageData         `json:"images,omitempty"`
+	Videos    []json.RawMessage   `json:"videos,omitempty"`
+	Questions *SystemOneQuestions `json:"questions"`
+	KeepAlive *Duration           `json:"keep_alive,omitempty"`
+}
+
+// SystemOneQuestions keeps questions in request order, which is the order of
+// the answers.
+type SystemOneQuestions = orderedmap.Map[string, SystemOneQuestion]
+
+// SystemOneQuestion is a noul (yes/no), choice, or score question. Criteria is
+// an object for noul and choice questions and an ordered array for score.
+type SystemOneQuestion struct {
+	Type         string          `json:"type"`
+	Instructions json.RawMessage `json:"instructions"`
+	Criteria     json.RawMessage `json:"criteria,omitempty"`
+}
+
+// SystemOneResponse is the response returned by [Client.SystemOne]. Each
+// answer's type field says which answer fields it has.
+type SystemOneResponse struct {
+	Model                 string            `json:"model"`
+	Answers               *SystemOneAnswers `json:"answers"`
+	Usage                 SystemOneUsage    `json:"usage"`
+	PromptEvalCachedCount *int              `json:"prompt_eval_cached_count,omitempty"`
+}
+
+// SystemOneAnswers keeps answers in request order.
+type SystemOneAnswers = orderedmap.Map[string, json.RawMessage]
+
+// SystemOneUsage counts the tokens evaluated and generated to answer.
+type SystemOneUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+}
+
 // EmbedRequest is the request passed to [Client.Embed].
 type EmbedRequest struct {
 	// Model is the model name.
 	Model string `json:"model"`
 
-	// Input is the input to embed.
+	// Runner selects a runner variant from a manifest list.
+	Runner string `json:"runner,omitempty"`
+
+	// Input is the input to embed. Three shapes are accepted:
+	//   - a string, or a []string — one text entry per item
+	//   - a map with any of "text", "image", "audio" — one multimodal item
+	//     (image/audio values are base64-encoded blobs)
+	//   - a list mixing strings and those maps — a batch where each item
+	//     owns its own media
 	Input any `json:"input"`
 
 	// KeepAlive controls how long the model will stay loaded in memory following
@@ -844,6 +1020,9 @@ type EmbeddingRequest struct {
 	// Model is the model name.
 	Model string `json:"model"`
 
+	// Runner selects a runner variant from a manifest list.
+	Runner string `json:"runner,omitempty"`
+
 	// Prompt is the textual prompt to embed.
 	Prompt string `json:"prompt"`
 
@@ -868,25 +1047,30 @@ type CreateRequest struct {
 	// Stream specifies whether the response is streaming; it is true by default.
 	Stream *bool `json:"stream,omitempty"`
 
-	// Quantize is the quantization format for the model; leave blank to not change the quantization level.
+	// Quantize is the quantization format to apply when importing safetensors weights.
 	Quantize string `json:"quantize,omitempty"`
 
-	// DraftQuantize is the quantization format for the draft model.
+	// DraftQuantize is the quantization format to apply when importing safetensors draft weights.
 	DraftQuantize string `json:"draft_quantize,omitempty"`
 
 	// From is the name of the model or file to use as the source.
 	From string `json:"from,omitempty"`
 
+	// List is the list of local model tags to include in a manifest list.
+	List []string `json:"list,omitempty"`
+
 	// RemoteHost is the URL of the upstream ollama API for the model (if any).
 	RemoteHost string `json:"remote_host,omitempty"`
 
-	// Files is a map of files include when creating the model.
+	// Files maps source file names to their SHA-256 digests.
 	Files map[string]string `json:"files,omitempty"`
 
-	// DraftFiles is a map of draft model files to include when creating the model.
+	// DraftFiles maps draft source file names to their SHA-256 digests.
 	DraftFiles map[string]string `json:"draft_files,omitempty"`
 
 	// Adapters is a map of LoRA adapters to include when creating the model.
+	//
+	// Deprecated: LoRA adapters are no longer supported.
 	Adapters map[string]string `json:"adapters,omitempty"`
 
 	// Template is the template used when constructing a request to the model.
@@ -913,6 +1097,9 @@ type CreateRequest struct {
 	// Requires is the minimum version of Ollama required by the model.
 	Requires string `json:"requires,omitempty"`
 
+	// Capabilities adds to the model's inherited or inferred capabilities.
+	Capabilities []string `json:"capabilities,omitempty"`
+
 	// Info is a map of additional information for the model
 	Info map[string]any `json:"info,omitempty"`
 
@@ -932,8 +1119,10 @@ type DeleteRequest struct {
 
 // ShowRequest is the request passed to [Client.Show].
 type ShowRequest struct {
-	Model  string `json:"model"`
-	System string `json:"system"`
+	Model        string `json:"model"`
+	Runner       string `json:"runner,omitempty"`
+	AllManifests bool   `json:"all_manifests,omitempty"`
+	System       string `json:"system"`
 
 	// Template is deprecated
 	Template string `json:"template"`
@@ -947,23 +1136,53 @@ type ShowRequest struct {
 
 // ShowResponse is the response returned from [Client.Show].
 type ShowResponse struct {
-	License       string             `json:"license,omitempty"`
-	Modelfile     string             `json:"modelfile,omitempty"`
-	Parameters    string             `json:"parameters,omitempty"`
-	Template      string             `json:"template,omitempty"`
-	System        string             `json:"system,omitempty"`
-	Renderer      string             `json:"renderer,omitempty"`
-	Parser        string             `json:"parser,omitempty"`
-	Details       ModelDetails       `json:"details,omitempty"`
-	Messages      []Message          `json:"messages,omitempty"`
-	RemoteModel   string             `json:"remote_model,omitempty"`
-	RemoteHost    string             `json:"remote_host,omitempty"`
-	ModelInfo     map[string]any     `json:"model_info"`
-	ProjectorInfo map[string]any     `json:"projector_info,omitempty"`
-	Tensors       []Tensor           `json:"tensors,omitempty"`
-	Capabilities  []model.Capability `json:"capabilities,omitempty"`
-	ModifiedAt    time.Time          `json:"modified_at,omitempty"`
-	Requires      string             `json:"requires,omitempty"`
+	Thinking       *model.Thinking    `json:"thinking,omitempty"`
+	License        string             `json:"license,omitempty"`  // Deprecated: use Licenses
+	Licenses       []string           `json:"licenses,omitempty"` // one entry per license layer; License joins them
+	Modelfile      string             `json:"modelfile,omitempty"`
+	Parameters     string             `json:"parameters,omitempty"`
+	Template       string             `json:"template,omitempty"`
+	System         string             `json:"system,omitempty"`
+	Renderer       string             `json:"renderer,omitempty"`
+	Parser         string             `json:"parser,omitempty"`
+	TemplateSource string             `json:"template_source,omitempty"`
+	Details        ModelDetails       `json:"details,omitempty"`
+	Messages       []Message          `json:"messages,omitempty"`
+	RemoteModel    string             `json:"remote_model,omitempty"`
+	RemoteHost     string             `json:"remote_host,omitempty"`
+	ModelInfo      map[string]any     `json:"model_info"`
+	ProjectorInfo  map[string]any     `json:"projector_info,omitempty"`
+	Tensors        []Tensor           `json:"tensors,omitempty"`
+	Capabilities   []model.Capability `json:"capabilities,omitempty"`
+	Voices         []string           `json:"voices,omitempty"`
+	Manifests      []ManifestSummary  `json:"manifests,omitempty"`
+	ModifiedAt     time.Time          `json:"modified_at,omitempty"`
+	Requires       string             `json:"requires,omitempty"`
+
+	// ServingContextLength is the per-request local context limit when an
+	// explicit configuration makes it known without loading the model. Zero
+	// means unknown; the architecture maximum remains in ModelInfo.
+	ServingContextLength int `json:"serving_context_length,omitempty"`
+}
+
+// ManifestSummary describes one child manifest available through a model tag.
+type ManifestSummary struct {
+	Digest   string `json:"digest,omitempty"`
+	Runner   string `json:"runner,omitempty"`
+	Format   string `json:"format,omitempty"`
+	Selected bool   `json:"selected,omitempty"`
+}
+
+// ShowManifest is a single manifest summary returned from [Client.ShowManifests].
+type ShowManifest struct {
+	Runner string `json:"runner,omitempty"`
+	ShowResponse
+}
+
+// ShowManifestsResponse is the response returned from [Client.ShowManifests].
+type ShowManifestsResponse struct {
+	Manifests []ShowManifest `json:"manifests"`
+	License   string         `json:"license,omitempty"`
 }
 
 // CopyRequest is the request passed to [Client.Copy].
@@ -975,6 +1194,7 @@ type CopyRequest struct {
 // PullRequest is the request passed to [Client.Pull].
 type PullRequest struct {
 	Model    string `json:"model"`
+	Runner   string `json:"runner,omitempty"`
 	Insecure bool   `json:"insecure,omitempty"` // Deprecated: ignored
 	Username string `json:"username"`           // Deprecated: ignored
 	Password string `json:"password"`           // Deprecated: ignored
@@ -1036,23 +1256,10 @@ type ModelRecommendation struct {
 	Thinking        *ModelRecommendationThinking `json:"thinking,omitempty"`
 }
 
-// ModelRecommendationThinking advertises the exact values accepted by
-// Ollama's think field and the model's default. Values may be booleans for
-// binary thinking controls or strings for adjustable effort levels.
-type ModelRecommendationThinking struct {
-	Values  []any `json:"values,omitempty"`
-	Default any   `json:"default,omitempty"`
-}
-
-// Clone returns an independent copy.
-func (t *ModelRecommendationThinking) Clone() *ModelRecommendationThinking {
-	if t == nil {
-		return nil
-	}
-	clone := *t
-	clone.Values = append([]any(nil), t.Values...)
-	return &clone
-}
+// ModelRecommendationThinking advertises the controls a model honors and its
+// default. Values may be booleans or named effort levels; other strings may
+// still be accepted by the endpoint and fall back to the default.
+type ModelRecommendationThinking = model.Thinking
 
 // ProcessResponse is the response from [Client.Process].
 // FitsResponse is the reply of GET /api/fits: whether loading a model now would unload
@@ -1275,6 +1482,9 @@ type ProcessModelResponse struct {
 	// rounds each slot up to a multiple of 256, so a request for 12345 serves 12544. It
 	// falls back to the requested figure until the engine has reported its own.
 	ContextLength int `json:"context_length"`
+
+	// Runner names the engine serving this model, as upstream reports it.
+	Runner string `json:"runner,omitempty"`
 
 	// Memory splits SizeVRAM by what the memory holds, summed across every device this
 	// model sits on. Its fields sum to SizeVRAM. Absent while a model is still loading,
@@ -1735,6 +1945,10 @@ type ModelDetails struct {
 	QuantizationLevel string   `json:"quantization_level"`
 	ContextLength     int      `json:"context_length,omitempty"`
 	EmbeddingLength   int      `json:"embedding_length,omitempty"`
+
+	// Runner identifies which runner serves this model. Manifest-list models
+	// list one row per child manifest; Runner is what distinguishes them.
+	Runner string `json:"runner,omitempty"`
 }
 
 // UserResponse provides information about a user.
@@ -1927,111 +2141,21 @@ func DefaultOptions() Options {
 	}
 }
 
-// ThinkValue represents a value that can be a boolean or a string ("high", "medium", "low", "max")
-type ThinkValue struct {
-	// Value can be a bool or string
-	Value interface{}
-}
+// ThinkValue represents a boolean or model-defined thinking level.
+type ThinkValue = model.ThinkValue
 
-// IsValid checks if the ThinkValue is valid
-func (t *ThinkValue) IsValid() bool {
-	if t == nil || t.Value == nil {
-		return true // nil is valid (means not set)
-	}
-
-	switch v := t.Value.(type) {
-	case bool:
-		return true
-	case string:
-		return v == "high" || v == "medium" || v == "low" || v == "max"
-	default:
-		return false
-	}
-}
-
-// IsBool returns true if the value is a boolean
-func (t *ThinkValue) IsBool() bool {
-	if t == nil || t.Value == nil {
-		return false
-	}
-	_, ok := t.Value.(bool)
-	return ok
-}
-
-// IsString returns true if the value is a string
-func (t *ThinkValue) IsString() bool {
-	if t == nil || t.Value == nil {
-		return false
-	}
-	_, ok := t.Value.(string)
-	return ok
-}
-
-// Bool returns the value as a bool (true if enabled in any way)
-func (t *ThinkValue) Bool() bool {
-	if t == nil || t.Value == nil {
-		return false
-	}
-
-	switch v := t.Value.(type) {
-	case bool:
-		return v
-	case string:
-		// Any string value ("high", "medium", "low", "max") means thinking is enabled
-		return v == "high" || v == "medium" || v == "low" || v == "max"
-	default:
-		return false
-	}
-}
-
-// String returns the value as a string
-func (t *ThinkValue) String() string {
-	if t == nil || t.Value == nil {
-		return ""
-	}
-
-	switch v := t.Value.(type) {
-	case string:
-		return v
-	case bool:
-		if v {
-			return "medium" // Default level when just true
-		}
-		return ""
-	default:
-		return ""
-	}
-}
-
-// UnmarshalJSON implements json.Unmarshaler
-func (t *ThinkValue) UnmarshalJSON(data []byte) error {
-	// Try to unmarshal as bool first
-	var b bool
-	if err := json.Unmarshal(data, &b); err == nil {
-		t.Value = b
+// ValidateLegacyThinking checks named levels for models without thinking metadata.
+// Transport types are checked by ThinkValue.UnmarshalJSON or IsValid.
+func ValidateLegacyThinking(think *ThinkValue) error {
+	if !think.IsString() {
 		return nil
 	}
-
-	// Try to unmarshal as string
-	var s string
-	if err := json.Unmarshal(data, &s); err == nil {
-		// Validate string values
-		if s != "high" && s != "medium" && s != "low" && s != "max" {
-			return fmt.Errorf("invalid think value: %q (must be \"high\", \"medium\", \"low\", \"max\", true, or false)", s)
-		}
-		t.Value = s
+	switch think.String() {
+	case "low", "medium", "high", "max":
 		return nil
+	default:
+		return fmt.Errorf("invalid think value: %q (must be \"high\", \"medium\", \"low\", \"max\", true, or false)", think.String())
 	}
-
-	return fmt.Errorf("think must be a boolean or string (\"high\", \"medium\", \"low\", \"max\", true, or false)")
-}
-
-// MarshalJSON implements json.Marshaler
-func (t *ThinkValue) MarshalJSON() ([]byte, error) {
-	if t == nil || t.Value == nil {
-		return []byte("null"), nil
-	}
-	return json.Marshal(t.Value)
 }
 
 type Duration struct {

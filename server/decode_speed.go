@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -84,7 +84,7 @@ func expectedDecode(in decodeInputs) (baseMs, perCtxMs float64, perCtxOK bool, u
 // activeWeightsFraction is the share of a model's weights one decoded token reads. For a mixture
 // of experts, the expert tensors count at expert_used_count / expert_count; everything else is
 // read in full. The token embedding is left out of both sides: decode reads one row of it.
-func activeWeightsFraction(f *ggml.GGML) float64 {
+func activeWeightsFraction(f *gguf.Model) float64 {
 	if f == nil {
 		return 1
 	}
@@ -97,7 +97,7 @@ func activeWeightsFraction(f *ggml.GGML) float64 {
 		if strings.HasPrefix(t.Name, "token_embd") {
 			continue
 		}
-		size := float64(t.Size())
+		size := float64(t.NumBytes())
 		total += size
 		if strings.Contains(t.Name, "_exps") {
 			exps += size

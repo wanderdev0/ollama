@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -153,7 +153,7 @@ func ProbeFitVRAM(
 	ctx context.Context,
 	gpus []ml.DeviceInfo,
 	modelPath string,
-	f *ggml.GGML,
+	f *gguf.Model,
 	adapters, projectors []string,
 	opts api.Options,
 	numParallel int,
@@ -179,10 +179,17 @@ func ProbeFitVRAM(
 	// device brings its own compute buffers and the pair costs 3.4x one, which is why
 	// getting split mode wrong put a probe 39% over the truth rather than 2x.
 	opts.NumCtx = numCtx
-	launch, err := newLlamaServerLaunchConfig(gpus, modelPath, f, adapters, projectors, opts, numParallel, kvCacheType, config, newLlamaServerMediaMarker())
+	launch, splitDirs, err := newLlamaServerLaunchConfig(gpus, modelPath, f, adapters, projectors, opts, numParallel, kvCacheType, config, newLlamaServerMediaMarker())
 	if err != nil {
 		return 0, 0, err
 	}
+	// A split model is launched through a directory of shard links made for this launch.
+	// Deferred first so it runs last, once the probe process is gone.
+	defer func() {
+		if _, err := removeSplitModelDirs(splitDirs); err != nil {
+			slog.Warn("fit probe: removing split model links", "error", err)
+		}
+	}()
 
 	ctx, cancel := context.WithTimeout(ctx, fitProbeTimeout)
 	defer cancel()

@@ -8,7 +8,8 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
@@ -125,7 +126,7 @@ func TestProbeCalibrationReusesTheDecidingSample(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var probed []int
 			s := &Scheduler{vramCalibration: llm.NewVRAMCalibration()}
-			s.fitProbe = func(_ context.Context, _ []ml.DeviceInfo, _ string, _ *ggml.GGML, _, _ []string, _ api.Options, _ int, _ string, _ llm.LlamaServerConfig, numCtx int) (uint64, int, error) {
+			s.fitProbe = func(_ context.Context, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ string, _ llm.LlamaServerConfig, numCtx int) (uint64, int, error) {
 				probed = append(probed, numCtx)
 				return 10*gib + uint64(numCtx)*1024, numCtx, nil
 			}
@@ -153,23 +154,18 @@ func TestProbeCalibrationReusesTheDecidingSample(t *testing.T) {
 	}
 }
 
-func trainedAt(t *testing.T, ctx int) *ggml.GGML {
+func trainedAt(t *testing.T, ctx int) *gguf.Model {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "model.gguf")
 	w, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ggml.WriteGGUF(w, ggml.KV{"general.architecture": "llama", "llama.context_length": uint32(ctx)}, nil); err != nil {
+	if err := gguftest.Write(w, gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(ctx)}, nil); err != nil {
 		t.Fatal(err)
 	}
 	w.Close()
-	r, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	f, err := ggml.Decode(r, -1)
+	f, err := gguf.ReadModel(path, -1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,7 +12,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
@@ -150,11 +150,11 @@ func (s *Scheduler) fits(ctx context.Context, m *Model, opts api.Options, numCtx
 		maxRunners = defaultModelsPerGPU * max(n, 1)
 	}
 
-	f, err := llm.LoadModel(m.ModelPath, 1024)
+	f, err := llm.LoadModel(m.ModelPath, 1024, m.ModelShardPaths...)
 	if err != nil {
 		return nil, err
 	}
-	numParallel, completion, _ := loadParallelism(req)
+	numParallel, completion := loadParallelism(req)
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 	resp.NumCtx = effectiveModelContext(req.opts.NumCtx, f)
 
@@ -202,7 +202,7 @@ func (s *Scheduler) fits(ctx context.Context, m *Model, opts api.Options, numCtx
 
 // dryPlacement is load's placement and prediction with the probe left out: an invocation
 // is predicted from its calibration where it has one and from metadata where it does not.
-func (s *Scheduler) dryPlacement(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *ggml.GGML, completion bool, predictedCtx, numParallel int) (placed []ml.DeviceInfo, launchOpts api.Options, predictedForLoad uint64, basis string) {
+func (s *Scheduler) dryPlacement(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, completion bool, predictedCtx, numParallel int) (placed []ml.DeviceInfo, launchOpts api.Options, predictedForLoad uint64, basis string) {
 	first := vramCalibrationKey(req, gpus, numParallel)
 	predicted := predictLlamaServerVRAM(s.vramCalibration, first, req, f, predictedCtx)
 	if s.vramCalibration.SampleCount(first) < 2 {
@@ -219,7 +219,9 @@ func (s *Scheduler) dryPlacement(req *LlmRequest, systemInfo ml.SystemInfo, gpus
 			return opts, key, predictLlamaServerVRAM(s.vramCalibration, key, req, f, predictedCtx), false
 		})
 	_, calibrated := s.vramCalibration.Predict(key, predictedCtx, 0, 0)
-	return placed, launchOpts, predicted + generationBatchSurchargeForCompletion(completion, launchOpts.NumBatch), predictionSource(calibrated, false)
+	var batchMemory uint64
+	launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
+	return placed, launchOpts, predicted + batchMemory, predictionSource(calibrated, false)
 }
 
 // borrowedEstimate stands in for the probe a real load would take. A load whose first
@@ -232,7 +234,7 @@ func (s *Scheduler) dryPlacement(req *LlmRequest, systemInfo ml.SystemInfo, gpus
 // Without it, gemma4:26b beside two resident models was answered "displaces gemma4:31b" from
 // a 131.5 GB metadata estimate across both cards, where the real load probes, measures about
 // 28 GB and fits on the card with room (2026-10-09).
-func (s *Scheduler) borrowedEstimate(first llm.CalibrationKey, req *LlmRequest, f *ggml.GGML, numCtx, maxGPUs int) (uint64, bool) {
+func (s *Scheduler) borrowedEstimate(first llm.CalibrationKey, req *LlmRequest, f *gguf.Model, numCtx, maxGPUs int) (uint64, bool) {
 	var best uint64
 	for n := 1; n <= max(maxGPUs, 1); n++ {
 		for _, batch := range []int{llamaServerGenerationBatchLarge, llamaServerGenerationBatchMedium, llamaServerGenerationBatchDefault, llamaServerGenerationBatchConstrained} {

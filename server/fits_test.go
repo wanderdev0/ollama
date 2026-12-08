@@ -15,7 +15,8 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
@@ -208,7 +209,7 @@ func TestFitsHandler(t *testing.T) {
 
 	sched, _ := fitsTestScheduler(t, ctx, 20*format.GibiByte)
 	s := Server{sched: sched, defaultNumCtx: 4096}
-	_, digest := createBinFile(t, ggml.KV{
+	_, digest := createBinFile(t, gguftest.KV{
 		"general.architecture":          "llama",
 		"llama.block_count":             uint32(1),
 		"llama.context_length":          uint32(65536),
@@ -218,7 +219,7 @@ func TestFitsHandler(t *testing.T) {
 		"tokenizer.ggml.tokens":         []string{""},
 		"tokenizer.ggml.scores":         []float32{0},
 		"tokenizer.ggml.token_type":     []int32{0},
-	}, []*ggml.Tensor{
+	}, []*gguftest.Tensor{
 		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
 		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
 	})
@@ -277,7 +278,7 @@ func TestFitsBorrowsTheMeasurementAProbeWouldTake(t *testing.T) {
 		s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo { return []ml.DeviceInfo{g0, g1} }
 		s.getSystemInfoFn = getSystemInfoFn
 		s.freeMemoryFn = func([]string) map[string]uint64 { return nil }
-		s.fitProbe = func(_ context.Context, _ []ml.DeviceInfo, _ string, _ *ggml.GGML, _, _ []string, _ api.Options, _ int, _ string, _ llm.LlamaServerConfig, numCtx int) (uint64, int, error) {
+		s.fitProbe = func(_ context.Context, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ string, _ llm.LlamaServerConfig, numCtx int) (uint64, int, error) {
 			return measured, numCtx, nil
 		}
 		r := residentRunner("registry.ollama.ai/library/resident:latest", g0, 23*format.GibiByte, false, time.Minute)

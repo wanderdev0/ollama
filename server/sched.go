@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"reflect"
 	"runtime"
@@ -20,12 +21,13 @@ import (
 	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/types/model"
-	"github.com/ollama/ollama/x/mlxrunner"
 )
 
 type LlmRequest struct {
@@ -53,10 +55,7 @@ type LlmRequest struct {
 	// explicitly requested.
 	useMMapAuto bool
 
-	// contextShift is a llama-server launch attribute resolved from the
-	// request-level shift option before scheduling.
-	contextShift bool
-	shift        *bool
+	shift *bool
 }
 
 type Scheduler struct {
@@ -165,11 +164,43 @@ type Scheduler struct {
 
 	// fitProbe measures a load without performing it; nil means llm.ProbeFitVRAM. Swapped
 	// only by tests, which cannot run llama-server.
-	fitProbe        func(ctx context.Context, gpus []ml.DeviceInfo, modelPath string, f *ggml.GGML, adapters, projectors []string, opts api.Options, numParallel int, kvCacheType string, config llm.LlamaServerConfig, numCtx int) (uint64, int, error)
-	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *ggml.GGML, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
+	fitProbe        func(ctx context.Context, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters, projectors []string, opts api.Options, numParallel int, kvCacheType string, config llm.LlamaServerConfig, numCtx int) (uint64, int, error)
+	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
+}
+
+// loadedModelsForName returns models still owned by loaded runners. The models
+// are read-only after resolution, so callers may use them after releasing
+// loadedMu even if a runner unloads in the meantime.
+func (s *Scheduler) loadedModelsForName(name model.Name, requestedRunner string) []*Model {
+	s.loadedMu.Lock()
+	runners := make([]*runnerRef, 0, len(s.loaded))
+	for _, runner := range s.loaded {
+		runners = append(runners, runner)
+	}
+	s.loadedMu.Unlock()
+
+	var models []*Model
+	for _, runner := range runners {
+		m := runner.model.Load()
+		if m == nil || !model.ParseName(m.Name).EqualFold(name) {
+			continue
+		}
+		if requestedRunner == "" {
+			// A single manifest has no alternate runner to select. For a list,
+			// an explicit lower-preference runner may differ from the default.
+			singleManifest := m.Digest != "" && m.ManifestDigest == m.Digest
+			if m.runnerSelection != "" && !singleManifest && !manifest.IsTopRunnerPreference(m.Runner) {
+				continue
+			}
+		} else if m.Runner != requestedRunner && m.runnerSelection != requestedRunner {
+			continue
+		}
+		models = append(models, m)
+	}
+	return models
 }
 
 // Default automatic value for number of models we allow per GPU
@@ -525,7 +556,7 @@ func vramCalibrationKey(req *LlmRequest, gpus []ml.DeviceInfo, numParallel int) 
 // It is the one case where the prediction is not merely imprecise but known-incomplete in
 // a known direction: too low, by more with more context. Saying so makes a placement that
 // later fails attributable, rather than looking like the model misbehaving.
-func (s *Scheduler) warnIfPredictionIsALowerBound(key llm.CalibrationKey, f *ggml.GGML, modelPath string, numCtx int, predicted uint64) {
+func (s *Scheduler) warnIfPredictionIsALowerBound(key llm.CalibrationKey, f *gguf.Model, modelPath string, numCtx int, predicted uint64) {
 	if f.KV().KVCacheModelIsComplete() {
 		return
 	}
@@ -654,7 +685,7 @@ func probePoints(trainCtx, numParallel int) ([2]int, bool) {
 // premeasured holds samples already taken for this key -- the one settlePlacement took to
 // decide the placement -- keyed by the context they were measured at. They count toward the
 // line and their contexts are not probed again.
-func (s *Scheduler) probeCalibration(ctx context.Context, key llm.CalibrationKey, req *LlmRequest, f *ggml.GGML, launchOpts api.Options, gpus []ml.DeviceInfo, numParallel int, numCtx int, premeasured map[int]uint64) bool {
+func (s *Scheduler) probeCalibration(ctx context.Context, key llm.CalibrationKey, req *LlmRequest, f *gguf.Model, launchOpts api.Options, gpus []ml.DeviceInfo, numParallel int, numCtx int, premeasured map[int]uint64) bool {
 	// Two distinct samples are what it takes to stop consulting the metadata: below that
 	// the slope still comes from the prior, and for these architectures the prior slope is
 	// the broken part. So the bar is a fitted line, not merely a calibrated answer -- one
@@ -717,7 +748,7 @@ func (s *Scheduler) probeCalibration(ctx context.Context, key llm.CalibrationKey
 
 // probeOnce measures one context without loading the model, and reports the context the
 // measurement is filed at.
-func (s *Scheduler) probeOnce(ctx context.Context, req *LlmRequest, f *ggml.GGML, launchOpts api.Options, gpus []ml.DeviceInfo, numParallel, numCtx int) (vram uint64, measuredCtx int, ok bool) {
+func (s *Scheduler) probeOnce(ctx context.Context, req *LlmRequest, f *gguf.Model, launchOpts api.Options, gpus []ml.DeviceInfo, numParallel, numCtx int) (vram uint64, measuredCtx int, ok bool) {
 	// launchOpts, not req.opts: the placement decision writes the split mode, the main
 	// device and the offload count into it, and those are part of the invocation being
 	// measured. Probing with the request's own options measures a load that was never
@@ -822,7 +853,7 @@ func predictionSource(calibrated, probed bool) string {
 
 // predictLlamaServerVRAM estimates VRAM for a llama-server load, preferring a measurement
 // of an earlier load made from the same inputs over the metadata estimate.
-func predictLlamaServerVRAM(cal *llm.VRAMCalibration, key llm.CalibrationKey, req *LlmRequest, f *ggml.GGML, numCtx int) uint64 {
+func predictLlamaServerVRAM(cal *llm.VRAMCalibration, key llm.CalibrationKey, req *LlmRequest, f *gguf.Model, numCtx int) uint64 {
 	weights, bytesPerToken := llm.PredictServerVRAMParts(req.model.ModelPath, req.model.ProjectorPaths, f)
 	predicted, _ := cal.Predict(key, numCtx, weights, bytesPerToken)
 	return predicted
@@ -830,13 +861,21 @@ func predictLlamaServerVRAM(cal *llm.VRAMCalibration, key llm.CalibrationKey, re
 
 // schedulerModelKey returns the scheduler map key for a model.
 // GGUF-backed models use ModelPath; safetensors/image models without a
-// ModelPath use manifest digest so distinct models don't collide.
+// ModelPath use the selected manifest digest so distinct child manifests don't
+// collide.
 func schedulerModelKey(m *Model) string {
 	if m == nil {
 		return ""
 	}
 	if m.ModelPath != "" {
+		if len(m.ModelShardPaths) > 0 {
+			// NUL cannot appear in a file path, so it unambiguously separates shard paths.
+			return strings.Join(m.modelPaths(), "\x00")
+		}
 		return m.ModelPath
+	}
+	if m.ManifestDigest != "" {
+		return "manifest:" + m.ManifestDigest
 	}
 	if m.Digest != "" {
 		return "digest:" + m.Digest
@@ -851,11 +890,26 @@ func schedulerModelKey(m *Model) string {
 }
 
 func resolveContextShift(shift *bool, m *Model) bool {
+	if !canContextShift(m) {
+		return false
+	}
 	if shift != nil {
 		return *shift
 	}
 
 	return supportsContextShift(m)
+}
+
+// launchContextShift ignores shift:false so that clients with different
+// shift settings share a runner; llm enforces shift:false per request.
+func launchContextShift(shift *bool, m *Model) bool {
+	return resolveContextShift(shift, m) || resolveContextShift(nil, m)
+}
+
+// canContextShift is false for models with a projector: llama-server disables
+// context shift whenever one is loaded, even when explicitly requested.
+func canContextShift(m *Model) bool {
+	return m == nil || len(m.ProjectorPaths) == 0
 }
 
 func supportsContextShift(m *Model) bool {
@@ -870,11 +924,11 @@ func supportsContextShift(m *Model) bool {
 	return true
 }
 
-func effectiveModelContext(numCtx int, f *ggml.GGML) int {
+func effectiveModelContext(numCtx int, f *gguf.Model) int {
 	return effectiveContext(numCtx, modelTrainContext(f))
 }
 
-func modelTrainContext(f *ggml.GGML) int {
+func modelTrainContext(f *gguf.Model) int {
 	if f == nil {
 		return 0
 	}
@@ -890,22 +944,18 @@ func effectiveContext(numCtx, trainCtx int) int {
 	return numCtx
 }
 
+func minimumRunnerContextLength(m *Model) int {
+	if m.CheckCapabilities(model.CapabilityVision) == nil || len(m.ProjectorPaths) > 0 {
+		// multimodal models require at least 2048 context
+		return 2048
+	}
+	return 4
+}
+
 // newLlmRequest builds the request the scheduler places, with the context floors every
 // load applies. The fit dry run builds its request here too, so it asks about the same load.
 func newLlmRequest(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) *LlmRequest {
-	if opts.NumCtx < 4 {
-		opts.NumCtx = 4
-	}
-
-	if m.CheckCapabilities(model.CapabilityVision) == nil {
-		// multimodal models require at least 2048 context
-		opts.NumCtx = max(opts.NumCtx, 2048)
-	}
-
-	contextShift := false
-	if m.ModelPath != "" {
-		contextShift = resolveContextShift(shift, m)
-	}
+	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
 
 	return &LlmRequest{
 		ctx:             c,
@@ -916,7 +966,6 @@ func newLlmRequest(c context.Context, m *Model, opts api.Options, sessionDuratio
 		errCh:           make(chan error, 1),
 		numCtxAuto:      numCtxAuto,
 		numBatchAuto:    numBatchAuto,
-		contextShift:    contextShift,
 		shift:           shift,
 	}
 }
@@ -990,8 +1039,12 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				s.loadedMu.Unlock()
 
 				if runner != nil {
-					if runner.needsReload(ctx, pending) || s.onLeasedDevice(runner) {
-						slog.Debug("reloading", "runner", runner)
+					reason := runner.reloadReason(ctx, pending)
+					if reason == "" && s.onLeasedDevice(runner) {
+						reason = "device leased"
+					}
+					if reason != "" {
+						slog.Info("reloading model", "reason", reason, "runner", runner)
 						runnerToExpire = runner
 					} else {
 						// Runner is usable, return it
@@ -1202,8 +1255,8 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				// do not delete the mismatched loaded runner, or wait for VRAM
 				// convergence.
 				slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
-				runner.unload()
 				s.loadedMu.Unlock()
+				runner.unload()
 				runner.refMu.Unlock()
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
@@ -1211,20 +1264,26 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				for _, r := range s.loaded {
 					runnersSnapshot = append(runnersSnapshot, r)
 				}
+				s.loadedMu.Unlock()
 				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
 				// unload() clears runner.model, so the name has to be taken before it.
 				// Read afterwards it is always empty, and an unload frame naming no model
 				// cannot be attributed to anything by a client watching memory.
 				name := ""
-				if runner.model != nil {
-					name = runner.model.Name
+				if m := runner.model.Load(); m != nil {
+					name = m.Name
 				}
 				reason := runner.unloadReason
+				// Keep the runner accounted for until Close finishes, without
+				// blocking requests for other loaded models during shutdown.
 				runner.unload()
 				if runner.usage != nil {
 					runner.usage.unloaded.Store(true)
 				}
-				delete(s.loaded, runner.modelKey)
+				s.loadedMu.Lock()
+				if s.loaded[runner.modelKey] == runner {
+					delete(s.loaded, runner.modelKey)
+				}
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
@@ -1267,10 +1326,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 // load creates a new model based on req and loads it. If requireFull is true then the model must be loaded fully onto GPUs
 // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
-	numParallel, completion, unsafeParallel := loadParallelism(req)
-	if unsafeParallel {
-		slog.Warn("model architecture does not currently support parallel requests", "architecture", req.model.Config.ModelFamily)
-	}
+	numParallel, completion := loadParallelism(req)
 
 	sessionDuration := envconfig.KeepAlive()
 	if req.sessionDuration != nil {
@@ -1280,7 +1336,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	s.loadedMu.Lock()
 	llama := s.activeLoading
 	loadingUsage := s.activeLoadingUsage
-	var f *ggml.GGML
+	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
 
@@ -1332,7 +1388,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		var err error
 		if !req.model.IsMLX() {
 			var loadErr error
-			f, loadErr = llm.LoadModel(req.model.ModelPath, 1024)
+			f, loadErr = llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
 			if loadErr != nil {
 				slog.Info("failed to load model metadata", "model", req.model.ModelPath, "error", loadErr)
 				req.errCh <- loadErr
@@ -1423,7 +1479,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// is to have been watching. Recorded against the settled key, so it can be
 			// compared with the sample this load will file under that same key.
 			s.warnIfPredictionIsALowerBound(calibrationKey, f, req.model.ModelPath, predictedCtx, predicted)
-			predictedForLoad := predicted + generationBatchSurchargeForCompletion(completion, launchOpts.NumBatch)
+			// A decision head reads its whole prompt without a KV cache, so llama-server's
+			// physical batch must hold the context; LlamaServerBatch says so, and what the
+			// larger batch costs beyond the default.
+			var batchMemory uint64
+			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
+			predictedForLoad := predicted + batchMemory
 
 			// Both figures are logged because only one of them is the prediction. The
 			// calibration models what a load holds; the surcharge on top is what the
@@ -1499,10 +1560,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
-			req.contextShift = resolveContextShift(req.shift, req.model)
 
 			config := llamaServerConfigForModel(req.model)
-			config.ContextShift = req.contextShift
+			config.ContextShift = launchContextShift(req.shift, req.model)
 			// The load begins here. The runner object does not exist until this returns,
 			// which is why a client watching /api/ps sees nothing at all for the duration:
 			// there is no runner to report yet. The edge has to be emitted from the point
@@ -1605,13 +1665,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				// some older models are not compatible with newer versions of llama.cpp
 				// show a generalized compatibility error until there is a better way to
 				// check for model compatibility
-				if errors.Is(err, ggml.ErrUnsupportedFormat) || strings.Contains(err.Error(), "failed to load model") {
+				if errors.Is(err, gguf.ErrUnsupported) || strings.Contains(err.Error(), "failed to load model") {
 					err = fmt.Errorf("%v: this model may be incompatible with your version of Ollama. If you previously pulled this model, try updating it by running `ollama pull %s`", err, req.model.ShortName)
 				}
 			}
 		} else {
-			modelName := req.model.ShortName
-			llama, err = mlxrunner.NewClient(modelName, req.opts.NumCtx)
+			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
 		}
 		if err != nil {
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
@@ -1727,11 +1786,17 @@ iGPUScan:
 	trainContext := modelTrainContext(f)
 	if effectiveNumCtx := llama.ContextLength(); req.model.ModelPath != "" && effectiveNumCtx > 0 {
 		req.opts.NumCtx = effectiveNumCtx
-		req.contextShift = resolveContextShift(req.shift, req.model)
+	}
+	runnerName := req.model.Runner
+	if req.model.IsMLX() && runnerName == "" {
+		runnerName = manifest.RunnerMLX
+	} else if llm.IsLlamaCPP(llama) {
+		// The loaded process is authoritative: a llama.cpp server may serve
+		// the model even when the manifest metadata says ggml.
+		runnerName = manifest.RunnerLlamaCPP
 	}
 	runner := &runnerRef{
 		usage:           loadingUsage,
-		model:           req.model,
 		modelPath:       req.model.ModelPath,
 		modelKey:        schedulerModelKey(req.model),
 		llama:           llama,
@@ -1739,6 +1804,7 @@ iGPUScan:
 		sessionDuration: sessionDuration,
 		gpus:            gpuIDs,
 		discreteGPUs:    discreteGPUs,
+		runner:          runnerName,
 		totalSize:       totalSize,
 		vramSize:        vramSize,
 		loading:         true,
@@ -1746,11 +1812,12 @@ iGPUScan:
 		numCtxAuto:      req.numCtxAuto,
 		numBatchAuto:    req.numBatchAuto,
 		useMMapAuto:     req.useMMapAuto,
-		contextShift:    req.contextShift,
+		contextShift:    req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
 		trainContext:    trainContext,
 		db:              s.db,
 		routingStop:     make(chan struct{}),
 	}
+	runner.model.Store(req.model)
 	runner.name = req.model.Name
 	runner.bandwidthByGPU = make(map[ml.DeviceID]uint64, len(loadGpus))
 	runner.pciByGPU = make(map[ml.DeviceID]string, len(loadGpus))
@@ -1776,13 +1843,17 @@ iGPUScan:
 	runner.refMu.Lock() // hold lock until running or aborted
 
 	s.loadedMu.Lock()
-	if oldRunner, ok := s.loaded[runner.modelKey]; ok {
-		// Shouldn't happen, but safeguard against leaking a runner
+	oldRunner := s.loaded[runner.modelKey]
+	s.loadedMu.Unlock()
+	if oldRunner != nil {
+		// Shouldn't happen, but safeguard against leaking a runner.
+		// Never wait for refMu or Close while holding loadedMu.
 		slog.Warn("model was still loaded", "old_runner", oldRunner, "new_runner", runner)
 		oldRunner.refMu.Lock()
 		oldRunner.unload()
 		oldRunner.refMu.Unlock()
 	}
+	s.loadedMu.Lock()
 	s.activeLoading = nil
 	s.activeLoadingUsage = nil
 	s.loaded[runner.modelKey] = runner
@@ -1921,7 +1992,7 @@ iGPUScan:
 	return false
 }
 
-func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(cal *llm.VRAMCalibration, f *ggml.GGML, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {
+func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(cal *llm.VRAMCalibration, f *gguf.Model, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {
 	if !req.numCtxAuto {
 		return 0, 0, 0, 0, 0, false
 	}
@@ -1949,7 +2020,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(cal *llm.VRAMCalibration, f *g
 	return oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, true
 }
 
-func explicitPartialGPUOffload(opts api.Options, f *ggml.GGML) bool {
+func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
 	if opts.NumGPU <= 0 || f == nil {
 		return false
 	}
@@ -1957,29 +2028,23 @@ func explicitPartialGPUOffload(opts api.Options, f *ggml.GGML) bool {
 	return uint64(opts.NumGPU) < f.KV().BlockCount()+1
 }
 
-func effectiveLlamaServerContext(numCtx int, f *ggml.GGML, numParallel int) int {
+func effectiveLlamaServerContext(numCtx int, f *gguf.Model, numParallel int) int {
 	return effectiveModelContext(numCtx, f) * max(numParallel, 1)
 }
 
 // loadParallelism is how many sequences a load of this request will serve at once, whether
 // it is a completion model, and whether the architecture forced parallelism down to one.
 // Shared by load and the fit dry run, so both predict the same context.
-func loadParallelism(req *LlmRequest) (numParallel int, completion, unsafeParallel bool) {
+func loadParallelism(req *LlmRequest) (numParallel int, completion bool) {
 	numParallel = max(int(envconfig.NumParallel()), 1)
 	completion = req.model.CheckCapabilities(model.CapabilityCompletion) == nil
 
-	// Embedding models should always be loaded with parallel=1
-	if !completion {
+	// MLX owns batching for generation, scoring, embeddings and speech.
+	// Keep the existing serial load for llama.cpp non-completion models.
+	if !completion && !req.model.IsMLX() {
 		numParallel = 1
 	}
-
-	// Some architectures are not safe with num_parallel > 1.
-	// ref: https://github.com/ollama/ollama/issues/4165
-	if slices.Contains([]string{"mllama", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "qwen3next", "lfm2", "lfm2moe", "nemotron_h", "nemotron_h_moe", "nemotron_h_omni"}, req.model.Config.ModelFamily) && numParallel != 1 {
-		numParallel = 1
-		unsafeParallel = true
-	}
-	return numParallel, completion, unsafeParallel
+	return numParallel, completion
 }
 
 // settleBatch chooses the generation batch for a placement and returns the options and the
@@ -2015,13 +2080,6 @@ func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveC
 	}
 
 	req.opts.NumBatch = automaticGenerationBatch(effectiveCtx, predictedVRAM, availableMemory, flashAttention, gpus)
-}
-
-func generationBatchSurchargeForCompletion(completion bool, batch int) uint64 {
-	if !completion {
-		return 0
-	}
-	return generationBatchSurcharge(batch)
 }
 
 func automaticGenerationBatch(effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) int {
@@ -2085,7 +2143,7 @@ func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool 
 		return false
 	}
 
-	return generationBatchSurcharge(batch) <= threshold-predictedVRAM
+	return llm.LlamaServerBatchMemory(batch) <= threshold-predictedVRAM
 }
 
 func generationBatchHasHeadroom(batch int, predictedVRAM, availableMemory uint64) bool {
@@ -2105,17 +2163,6 @@ func nextLowerGenerationBatch(batch int) int {
 		return llamaServerGenerationBatchMedium
 	default:
 		return llamaServerGenerationBatchDefault
-	}
-}
-
-func generationBatchSurcharge(batch int) uint64 {
-	switch {
-	case batch >= llamaServerGenerationBatchLarge:
-		return 2 * format.GibiByte
-	case batch >= llamaServerGenerationBatchMedium:
-		return 768 * format.MebiByte
-	default:
-		return 0
 	}
 }
 
@@ -2340,7 +2387,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
 		"available_gpu_count", len(all))
 }
 
-func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *ggml.GGML, numParallel int) api.Options {
+func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 	predictedVRAM := predictLlamaServerVRAM(s.vramCalibration, vramCalibrationKey(req, gpus, numParallel), req, f, predictedCtx)
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
@@ -2402,8 +2449,8 @@ func allDevicesLibrary(gpus []ml.DeviceInfo, library string) bool {
 	return true
 }
 
-func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *ggml.GGML, numParallel int) {
-	modelSize := modelFileSize(req.model.ModelPath)
+func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) {
+	modelSize := modelFileSize(req.model.modelPaths()...)
 	loadedMmapSize := s.loadedMmapModelSizeLocked()
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 	predictedVRAM := predictLlamaServerVRAM(s.vramCalibration, vramCalibrationKey(req, gpus, numParallel), req, f, predictedCtx)
@@ -2464,15 +2511,19 @@ func mmapHostPressureHeadroom(totalMemory uint64) uint64 {
 	return max(8*format.GigaByte, totalMemory/10)
 }
 
-func modelFileSize(path string) uint64 {
-	if path == "" {
-		return 0
+func modelFileSize(paths ...string) uint64 {
+	var size uint64
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Size() < 0 || uint64(info.Size()) > math.MaxUint64-size {
+			return 0
+		}
+		size += uint64(info.Size())
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	return uint64(info.Size())
+	return size
 }
 
 func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
@@ -2481,7 +2532,7 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 		if !runnerUsesMmap(r) {
 			continue
 		}
-		if size := modelFileSize(r.modelPath); size > 0 {
+		if size := modelFileSize(r.model.Load().modelPaths()...); size > 0 {
 			total += size
 		} else {
 			total += r.totalSize
@@ -2612,6 +2663,7 @@ type runnerRef struct {
 	lastReported atomic.Pointer[loadedModel]
 	gpus         []ml.DeviceID // Recorded at time of provisioning
 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
+	runner       string
 	vramSize     uint64
 	totalSize    uint64
 
@@ -2622,7 +2674,8 @@ type runnerRef struct {
 	// lease's polling does not ask again.
 	leaseExpiring bool
 
-	model        *Model
+	// model is atomic so lookups can read it without contending on refMu.
+	model        atomic.Pointer[Model]
 	modelPath    string
 	modelKey     string
 	numParallel  int
@@ -2649,7 +2702,7 @@ func (runner *runnerRef) unload() {
 	if runner.llama != nil {
 		runner.llama.Close()
 	}
-	runner.model = nil
+	runner.model.Store(nil)
 	runner.Options = nil
 	runner.gpus = nil
 	runner.contextShift = false
@@ -2717,6 +2770,11 @@ func (runner *runnerRef) routingKey() string {
 }
 
 func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool {
+	return runner.reloadReason(ctx, req) != ""
+}
+
+// reloadReason returns why the loaded runner cannot serve req, or "" if it can.
+func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) string {
 	slog.Debug("evaluating already loaded", "model", schedulerModelKey(req.model))
 	runner.refMu.Lock()
 	defer runner.refMu.Unlock()
@@ -2727,7 +2785,7 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 	}
 
 	if runner.Options == nil {
-		return true
+		return "runner has no options"
 	}
 
 	// Don't reload runner if num_gpu=-1 was provided
@@ -2748,24 +2806,28 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 		optsNew.NumGPU = -1
 	}
 
-	contextShift := req.contextShift
-	if req.model.ModelPath != "" {
-		contextShift = resolveContextShift(req.shift, req.model)
-	}
-	if runner.contextShift != contextShift {
-		return true
+	if req.model.ModelPath != "" && resolveContextShift(req.shift, req.model) && !runner.contextShift {
+		return "request needs context shift, which the loaded runner was launched without"
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if !reflect.DeepEqual(runner.model.AdapterPaths, req.model.AdapterPaths) || // have the adapters changed?
-		!reflect.DeepEqual(runner.model.ProjectorPaths, req.model.ProjectorPaths) || // have the projectors changed?
-		(!runner.model.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew)) || // have the runner options changed?
-		runner.llama.Ping(ctx) != nil {
-		return true
+	loaded := runner.model.Load()
+	switch {
+	case loaded == nil:
+		return "no model loaded"
+	case !reflect.DeepEqual(loaded.AdapterPaths, req.model.AdapterPaths):
+		return "adapters changed"
+	case !reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths):
+		return "projectors changed"
+	case !loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew):
+		return "runner options changed"
+	}
+	if err := runner.llama.Ping(ctx); err != nil {
+		return "runner did not respond: " + err.Error()
 	}
 
-	return false
+	return ""
 }
 
 // Free memory reporting on GPUs can lag for a while even after the runner
@@ -2849,8 +2911,8 @@ func (runner *runnerRef) LogValue() slog.Value {
 	}
 	attrs := []slog.Attr{}
 	if runner.refMu.TryLock() {
-		if runner.model != nil {
-			attrs = append(attrs, slog.String("name", runner.model.Name))
+		if m := runner.model.Load(); m != nil {
+			attrs = append(attrs, slog.String("name", m.Name))
 		}
 		if len(runner.gpus) > 0 {
 			attrs = append(attrs,
@@ -2948,8 +3010,8 @@ func (s *Scheduler) evictAllAndWait(ctx context.Context, keepKey string) bool {
 
 	slog.Info("evicting all other loaded models for OOM retry", "count", len(runnersToExpire))
 	for _, r := range runnersToExpire {
-		if r.model != nil {
-			s.publishEvent(api.ModelEvent{Type: EventEvict, Model: r.model.Name, Reason: "oom-retry"})
+		if m := r.model.Load(); m != nil {
+			s.publishEvent(api.ModelEvent{Type: EventEvict, Model: m.Name, Reason: "oom-retry"})
 		}
 	}
 	for _, runner := range runnersToExpire {
@@ -3055,28 +3117,44 @@ func pickRunnerToUnload(runnerList []*runnerRef) *runnerRef {
 
 func (s *Scheduler) unloadAllRunners() {
 	s.loadedMu.Lock()
-	defer s.loadedMu.Unlock()
-
+	runners := make([]llm.LlamaServer, 0, len(s.loaded)+1)
 	if s.activeLoading != nil {
 		slog.Debug("shutting down currently loading runner")
-		s.activeLoading.Close()
+		runners = append(runners, s.activeLoading)
 		s.activeLoading = nil
 	}
-
 	for model, runner := range s.loaded {
 		if runner.llama != nil {
 			slog.Debug("shutting down runner", "model", model)
-			runner.llama.Close()
+			runners = append(runners, runner.llama)
 		}
 	}
+	s.loadedMu.Unlock()
+
+	var stops sync.WaitGroup
+	for _, runner := range runners {
+		stops.Go(func() { runner.Close() })
+	}
+	stops.Wait()
 }
 
 func (s *Scheduler) expireRunner(model *Model) {
 	modelKey := schedulerModelKey(model)
+	var runners []*runnerRef
+
 	s.loadedMu.Lock()
-	runner, ok := s.loaded[modelKey]
+	if runner, ok := s.loaded[modelKey]; ok {
+		runners = append(runners, runner)
+	} else if model != nil && model.Name != "" {
+		for _, runner := range s.loaded {
+			if m := runner.model.Load(); m != nil && m.Name == model.Name {
+				runners = append(runners, runner)
+			}
+		}
+	}
 	s.loadedMu.Unlock()
-	if ok {
+
+	for _, runner := range runners {
 		runner.refMu.Lock()
 		runner.unloadReason = api.UnloadRequested
 		runner.expiresAt = time.Now()
@@ -3095,7 +3173,8 @@ func (s *Scheduler) expireRunner(model *Model) {
 // loadedModel is a point-in-time snapshot of a loaded runner's state, safe to
 // use without holding any scheduler locks.
 type loadedModel struct {
-	model *Model
+	model  *Model
+	runner string
 
 	// name and loading describe a runner that could not be inspected because it is still
 	// loading. model is nil in that case; everything else is unknown until the load ends.
@@ -3264,7 +3343,7 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			}
 			continue
 		}
-		if r.model == nil {
+		if r.model.Load() == nil {
 			// Unloaded after the snapshot above was taken
 			r.refMu.Unlock()
 			continue
@@ -3286,7 +3365,8 @@ func (s *Scheduler) loadedModels() []loadedModel {
 // merely reading wrong, which is not an improvement.
 func (r *runnerRef) reportLocked() loadedModel {
 	lm := loadedModel{
-		model:     r.model,
+		model:     r.model.Load(),
+		runner:    r.runner,
 		busy:      r.refCount > 0,
 		size:      int64(r.totalSize),
 		sizeVRAM:  int64(r.vramSize),

@@ -179,9 +179,8 @@ func TestRunnerOnLeasedCardIsNotReused(t *testing.T) {
 			s.getGpuFn = getGpuFn
 			s.getSystemInfoFn = getSystemInfoFn
 			a := newScenarioRequest(t, ctx, "ollama-model-1", 10, &api.Duration{Duration: time.Minute}, nil)
-			// As getRunner would set them, so a second identical request matches the runner.
+			// As getRunner would set it, so a second identical request matches the runner.
 			a.req.opts.NumCtx = 32 // the scenario model is trained at 32; more would be clamped and never match
-			a.req.contextShift = resolveContextShift(a.req.shift, a.req.model)
 			s.newServerFn = a.newServer
 			s.pendingReqCh <- a.req
 			s.Run(ctx)

@@ -61,18 +61,15 @@ func createInfoTestModel(t *testing.T, name, digest string) {
 
 	fn := func(resp api.ProgressResponse) { t.Logf("Status: %s", resp.Status) }
 
-	baseLayers, err := ggufLayers(digest, "test.gguf", fn)
+	baseLayers, err := ggufLayersWithMediaType(digest, "test.gguf", "", fn)
 	if err != nil {
 		t.Fatalf("failed to build layers: %v", err)
 	}
 
-	config := &model.ConfigV2{
-		OS:           "linux",
-		Architecture: "amd64",
-	}
+	config := &model.ConfigV2{}
 
 	r := api.CreateRequest{Name: name, Files: map[string]string{"test.gguf": digest}}
-	if err := createModel(r, model.ParseName(name), baseLayers, config, fn); err != nil {
+	if err := createModel(t.Context(), r, model.ParseName(name), baseLayers, config, fn); err != nil {
 		t.Fatalf("failed to create model %s: %v", name, err)
 	}
 }
