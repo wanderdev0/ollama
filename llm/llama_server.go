@@ -190,7 +190,10 @@ type llamaServerRunner struct {
 
 	// promptCache follows the engine's host-RAM prompt cache from its log: the swap each
 	// request paid for, and how full the cache is.
-	promptCache      promptCacheTracker
+	promptCache promptCacheTracker
+	// checkpoints is the slot's context checkpoints as the last finished request left them.
+	// Read from that request's timings, so it is as of then; guarded by genMu.
+	checkpoints      *api.CheckpointState
 	gpuLayers        uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow int    // number of GPU-selected layers partially overflowed to CPU
 	status           *StatusWriter
@@ -1843,6 +1846,27 @@ type llamaServerTimings struct {
 	CacheCheckpoint          *int  `json:"cache_checkpoint"`
 	CacheRollbackUnavailable *bool `json:"cache_rollback_unavailable"`
 	CtxShifts                *int  `json:"ctx_shifts"`
+
+	// The slot's context checkpoints when the request finished, from the fork's llama-server:
+	// count, total bytes, the part shared with a parked copy in the prompt cache, and how many
+	// this request created. Absent from an engine that does not report them.
+	Checkpoints            *int    `json:"checkpoints"`
+	CheckpointsBytes       *uint64 `json:"checkpoints_bytes"`
+	CheckpointsBytesShared *uint64 `json:"checkpoints_bytes_shared"`
+	CheckpointsCreated     *int    `json:"checkpoints_created"`
+}
+
+// checkpointState is the slot's checkpoints as the request left them, or nil when the engine
+// did not report them.
+func (t llamaServerTimings) checkpointState() *api.CheckpointState {
+	if t.Checkpoints == nil || t.CheckpointsBytes == nil {
+		return nil
+	}
+	c := &api.CheckpointState{Count: *t.Checkpoints, Bytes: *t.CheckpointsBytes}
+	if t.CheckpointsBytesShared != nil {
+		c.SharedBytes = *t.CheckpointsBytesShared
+	}
+	return c
 }
 
 // cacheMatch is the engine's account of the match, or nil when it gave none.
@@ -3963,6 +3987,9 @@ func (s *llamaServerRunner) SetOnGenerationDone(fn func(api.GenerationTimings, *
 
 func (s *llamaServerRunner) notifyGeneration(t llamaServerTimings, swap *api.PromptCacheSwap, meta *api.GenerationMeta) {
 	s.genMu.Lock()
+	if c := t.checkpointState(); c != nil {
+		s.checkpoints = c
+	}
 	fn := s.onGeneration
 	s.genMu.Unlock()
 	if fn == nil {
@@ -3979,6 +4006,7 @@ func (s *llamaServerRunner) notifyGeneration(t llamaServerTimings, swap *api.Pro
 		PromptCacheSwap:    swap,
 		PromptCacheMatch:   t.cacheMatch(),
 		ContextShifts:      t.CtxShifts,
+		CheckpointsCreated: t.CheckpointsCreated,
 	}, meta)
 }
 
@@ -4033,7 +4061,7 @@ func (s *llamaServerRunner) Activity(ctx context.Context, busy bool) *api.Runner
 	if !s.activityAt.IsZero() && time.Since(s.activityAt) < activityTTL(s.activityCached, busy) {
 		cached := s.activityCached
 		s.activityMu.Unlock()
-		return withPromptCache(cached, s.promptCache.snapshot())
+		return withCheckpoints(withPromptCache(cached, s.promptCache.snapshot()), s.checkpointSnapshot())
 	}
 	s.activityMu.Unlock()
 
@@ -4044,7 +4072,26 @@ func (s *llamaServerRunner) Activity(ctx context.Context, busy bool) *api.Runner
 	// serve /slots is asked at most once per TTL rather than on every request.
 	s.activityCached, s.activityAt = activity, time.Now()
 	s.activityMu.Unlock()
-	return withPromptCache(activity, s.promptCache.snapshot())
+	return withCheckpoints(withPromptCache(activity, s.promptCache.snapshot()), s.checkpointSnapshot())
+}
+
+func (s *llamaServerRunner) checkpointSnapshot() *api.CheckpointState {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.checkpoints == nil {
+		return nil
+	}
+	c := *s.checkpoints
+	return &c
+}
+
+// withCheckpoints attaches the slot's checkpoints to an activity reading. activity is already
+// a private copy (withPromptCache made it), so it is set in place.
+func withCheckpoints(activity *api.RunnerActivity, c *api.CheckpointState) *api.RunnerActivity {
+	if activity != nil {
+		activity.Checkpoints = c
+	}
+	return activity
 }
 
 // withPromptCache attaches the cache occupancy to a /slots reading. It comes from the log,

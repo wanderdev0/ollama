@@ -312,6 +312,8 @@ message GenerationTimings {
   optional PromptCacheMatch prompt_cache_match = 7;
   // Context shifts during this request's generation. Absent when there were none.
   optional int32 context_shifts = 8;
+  // Context checkpoints this request created. Absent when the engine did not say.
+  optional int32 checkpoints_created = 9;
 }
 
 // The engine's own account of a prompt's cache match. Counts only, no token content.
@@ -552,6 +554,17 @@ message RunnerActivity {
   int32 prompt_tokens_cached = 6;
   int32 decoded = 7;
   optional PromptCacheState prompt_cache = 8;
+  // The slot's context checkpoints, as the last finished request left them. Host RAM.
+  optional CheckpointState checkpoints = 9;
+}
+
+// Context checkpoints held for the conversation in a runner's slot. Host RAM, not VRAM.
+// shared_bytes is the part also held by a parked copy in the prompt cache, and already in
+// PromptCacheState.bytes; the slot adds bytes - shared_bytes on top of the cache.
+message CheckpointState {
+  optional int32 count = 1;
+  optional uint64 bytes = 2;
+  optional uint64 shared_bytes = 3;
 }
 
 // Host memory and CPU, as the machine reports them.

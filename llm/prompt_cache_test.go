@@ -355,3 +355,37 @@ func TestChatReportsGenerationDoneWithItsHint(t *testing.T) {
 		t.Errorf("meta = %+v, want the request's", metas[0])
 	}
 }
+
+func TestCheckpointStateFromTimings(t *testing.T) {
+	var none llamaServerTimings
+	if none.checkpointState() != nil {
+		t.Fatal("an engine that reports no checkpoints must give no state")
+	}
+	n, b, sh := 3, uint64(2400<<20), uint64(800<<20)
+	got := llamaServerTimings{Checkpoints: &n, CheckpointsBytes: &b, CheckpointsBytesShared: &sh}.checkpointState()
+	if got == nil || got.Count != 3 || got.Bytes != b || got.SharedBytes != sh {
+		t.Fatalf("got %+v", got)
+	}
+
+	act := withCheckpoints(withPromptCache(&api.RunnerActivity{Phase: "idle"}, nil), got)
+	if act.Checkpoints != got {
+		t.Fatal("checkpoints not attached")
+	}
+	if withCheckpoints(nil, got) != nil {
+		t.Fatal("a missing reading must stay missing")
+	}
+}
+
+func TestCheckpointTimingsDecode(t *testing.T) {
+	var lt llamaServerTimings
+	raw := `{"prompt_n":10,"checkpoints":2,"checkpoints_bytes":1677721600,"checkpoints_bytes_shared":0,"checkpoints_created":1}`
+	if err := json.Unmarshal([]byte(raw), &lt); err != nil {
+		t.Fatal(err)
+	}
+	if c := lt.checkpointState(); c == nil || c.Count != 2 || c.Bytes != 1677721600 {
+		t.Fatalf("got %+v", c)
+	}
+	if lt.CheckpointsCreated == nil || *lt.CheckpointsCreated != 1 {
+		t.Fatal("checkpoints_created not read")
+	}
+}

@@ -1576,6 +1576,10 @@ type GenerationTimings struct {
 	// ContextShifts counts the context shifts during this request's generation. Absent
 	// when there were none.
 	ContextShifts *int `json:"context_shifts,omitempty"`
+
+	// CheckpointsCreated is how many context checkpoints this request created. Absent from an
+	// engine that does not report it; 0 is reported.
+	CheckpointsCreated *int `json:"checkpoints_created,omitempty"`
 }
 
 // PromptCacheMatch is the engine's own account of a prompt's cache match. Counts only.
@@ -1753,6 +1757,28 @@ type RunnerActivity struct {
 	// reported it. Absent until the first request, which is when the engine first reports
 	// it -- there is no way to ask for it.
 	PromptCache *PromptCacheState `json:"prompt_cache,omitempty"`
+
+	// Checkpoints is the context checkpoints the runner's slot holds, as the last finished
+	// request left them. Absent until the first request, and from an engine that does not
+	// report them.
+	Checkpoints *CheckpointState `json:"checkpoints,omitempty"`
+}
+
+// CheckpointState is the context checkpoints of the conversation in the runner's slot.
+//
+// A checkpoint is a copy of the memory that cannot be cut back to an arbitrary position (SWA
+// windows, recurrent state), taken so a later prompt that diverges can roll back to it
+// instead of re-processing from the start. Like the prompt cache it is host RAM, not VRAM,
+// and per runner. Sizes measured here: gemma4:31b 800 MiB each, qwen3.8-flash-next 113 MiB,
+// dsv4-flash 17 MiB; at most 32 per slot. Full-attention-only models take none.
+//
+// SharedBytes is the part of Bytes also held by a conversation parked in the prompt cache:
+// checkpoints are reference-counted, so that memory exists once and is already counted in
+// PromptCacheState.Bytes. The RAM the slot adds on top of the cache is Bytes - SharedBytes.
+type CheckpointState struct {
+	Count       int    `json:"count"`
+	Bytes       uint64 `json:"bytes"`
+	SharedBytes uint64 `json:"shared_bytes"`
 }
 
 // ModelPlacement says which part of a model went where, for a load split across devices.
