@@ -1567,6 +1567,35 @@ type GenerationTimings struct {
 	// measured on qwen3:32b, a turn whose PromptMs was 24 ms took 650 ms, 510 of them moving
 	// the other conversation's 1.6 GB cache out to RAM and this one's back in.
 	PromptCacheSwap *PromptCacheSwap `json:"prompt_cache_swap,omitempty"`
+
+	// PromptCacheMatch is how the engine matched this prompt to the cache it held: what it
+	// had, how much of that matched, and whether its memory could roll back that far.
+	// Absent when the engine did not say.
+	PromptCacheMatch *PromptCacheMatch `json:"prompt_cache_match,omitempty"`
+
+	// ContextShifts counts the context shifts during this request's generation. Absent
+	// when there were none.
+	ContextShifts *int `json:"context_shifts,omitempty"`
+}
+
+// PromptCacheMatch is the engine's own account of a prompt's cache match. Counts only.
+//
+// Held - CommonPrefix tokens were dropped because they no longer matched the prompt.
+// CommonPrefix - PromptTokensCached were dropped because the memory could not roll back
+// that far (SWA or recurrent state), or because an identical prompt re-evaluates its last
+// token.
+type PromptCacheMatch struct {
+	// Held is how many tokens the slot held when this request was matched to it, after
+	// any host-RAM restore (PromptCacheSwap says whether one happened). 0: it was empty.
+	Held *int `json:"held,omitempty"`
+	// CommonPrefix is how many of Held equal the start of this prompt.
+	CommonPrefix *int `json:"common_prefix,omitempty"`
+	// CheckpointTokens is set when a context checkpoint was restored instead of rolling
+	// back to CommonPrefix: the tokens that checkpoint covers.
+	CheckpointTokens *int `json:"checkpoint_tokens,omitempty"`
+	// RollbackUnavailable is true when no checkpoint was usable and the engine
+	// re-processed from 0 despite a common prefix.
+	RollbackUnavailable *bool `json:"rollback_unavailable,omitempty"`
 }
 
 // PromptCacheSwap describes one swap in llama-server's host-RAM prompt cache

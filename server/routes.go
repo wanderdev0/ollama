@@ -2438,8 +2438,8 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	// General
 	r.HEAD("/", func(c *gin.Context) { c.String(http.StatusOK, "Ollama is running") })
 	r.GET("/", func(c *gin.Context) { c.String(http.StatusOK, "Ollama is running") })
-	r.HEAD("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
-	r.GET("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
+	r.HEAD("/api/version", versionHandler)
+	r.GET("/api/version", versionHandler)
 	r.GET("/api/status", s.StatusHandler)
 	// Codex uses this existing Ollama listener for both native and Ollama
 	// models. The proxy selects the upstream per request.
@@ -4455,4 +4455,17 @@ func filterThinkTags(msgs []api.Message, m *Model) []api.Message {
 		}
 	}
 	return msgs
+}
+
+// versionHandler serves /api/version: upstream's {"version"} plus the slop fork's build stamp,
+// each field omitted when the build did not set it.
+func versionHandler(c *gin.Context) {
+	body := gin.H{"version": version.Version}
+	if version.ForkCommit != "" {
+		body["fork_commit"] = version.ForkCommit
+	}
+	if version.LlamaCpp != "" {
+		body["llama_cpp"] = version.LlamaCpp
+	}
+	c.JSON(http.StatusOK, body)
 }

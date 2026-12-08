@@ -1835,6 +1835,30 @@ type llamaServerTimings struct {
 	PromptMS  float64 `json:"prompt_ms"`
 	PredictN  int     `json:"predicted_n"`
 	PredictMS float64 `json:"predicted_ms"`
+
+	// How the prompt was matched to the slot's cache, from the fork's llama-server. Each is
+	// absent when the engine did not report it (an older engine, or cache_prompt off).
+	CacheHeld                *int  `json:"cache_held"`
+	CacheCommonPrefix        *int  `json:"cache_common_prefix"`
+	CacheCheckpoint          *int  `json:"cache_checkpoint"`
+	CacheRollbackUnavailable *bool `json:"cache_rollback_unavailable"`
+	CtxShifts                *int  `json:"ctx_shifts"`
+}
+
+// cacheMatch is the engine's account of the match, or nil when it gave none.
+func (t llamaServerTimings) cacheMatch() *api.PromptCacheMatch {
+	if t.CacheHeld == nil && t.CacheCommonPrefix == nil {
+		return nil
+	}
+	m := &api.PromptCacheMatch{
+		Held:             t.CacheHeld,
+		CommonPrefix:     t.CacheCommonPrefix,
+		CheckpointTokens: t.CacheCheckpoint,
+	}
+	if t.CacheRollbackUnavailable != nil && *t.CacheRollbackUnavailable {
+		m.RollbackUnavailable = t.CacheRollbackUnavailable
+	}
+	return m
 }
 
 func (t llamaServerTimings) promptEvalCount() int {
@@ -3953,6 +3977,8 @@ func (s *llamaServerRunner) notifyGeneration(t llamaServerTimings, swap *api.Pro
 		EvalMs:             t.PredictMS,
 		Decoded:            t.PredictN,
 		PromptCacheSwap:    swap,
+		PromptCacheMatch:   t.cacheMatch(),
+		ContextShifts:      t.CtxShifts,
 	}, meta)
 }
 

@@ -308,6 +308,24 @@ message GenerationTimings {
   optional double eval_ms = 4;
   optional int32 decoded = 5;
   optional PromptCacheSwap prompt_cache_swap = 6;
+  // How the engine matched this prompt to the cache it held. Absent when it did not say.
+  optional PromptCacheMatch prompt_cache_match = 7;
+  // Context shifts during this request's generation. Absent when there were none.
+  optional int32 context_shifts = 8;
+}
+
+// The engine's own account of a prompt's cache match. Counts only, no token content.
+// held - common_prefix tokens no longer matched; common_prefix - prompt_tokens_cached were
+// dropped because SWA or recurrent memory could not roll back that far.
+message PromptCacheMatch {
+  // Tokens the slot held when matched, after any host-RAM restore. 0 = empty.
+  optional int32 held = 1;
+  // Of held, how many equal the start of this prompt.
+  optional int32 common_prefix = 2;
+  // Set when a context checkpoint was restored instead: the tokens it covers.
+  optional int32 checkpoint_tokens = 3;
+  // True when no checkpoint was usable and the prompt was re-processed from 0.
+  optional bool rollback_unavailable = 4;
 }
 
 // The /api/info body. Sent on the first sample and whenever it has changed.
