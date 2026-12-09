@@ -488,6 +488,9 @@ func llamaServerParams(launch llamaServerLaunchConfig, port int) []string {
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendCacheRAMArgs(params, envconfig.CacheRAM())
+	if !launch.decision {
+		params = appendCacheDiskArgs(params, envconfig.CacheDisk(), envconfig.CacheDiskMax(), port)
+	}
 	params = appendJinjaArgs(params, launch.config)
 
 	params = appendMMProjArgs(params, launch)
@@ -801,6 +804,37 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 		return append(params, "--load-mode", "none")
 	}
 
+	return params
+}
+
+// cacheDiskClear empties the disk tier directory once per ollama process, before its first
+// runner starts. Files from an earlier process are unreadable (their key died with it), so
+// this is housekeeping, not secrecy.
+var cacheDiskClear sync.Once
+
+// appendCacheDiskArgs passes OLLAMA_CACHE_DISK through as --cache-disk, one subdirectory per
+// runner: each llama-server clears its directory when it starts, so two runners must never
+// share one. A bad OLLAMA_CACHE_DISK_MAX is dropped with a warning, which means no limit.
+func appendCacheDiskArgs(params []string, dir, maxMiB string, port int) []string {
+	if dir == "" {
+		return params
+	}
+	cacheDiskClear.Do(func() {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "runner-") {
+				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+			}
+		}
+	})
+	params = append(params, "--cache-disk", filepath.Join(dir, "runner-"+strconv.Itoa(port)))
+	if maxMiB != "" {
+		if n, err := strconv.Atoi(maxMiB); err != nil || n < 0 {
+			slog.Warn("ignoring OLLAMA_CACHE_DISK_MAX: want MiB as a non-negative integer", "value", maxMiB)
+		} else {
+			params = append(params, "--cache-disk-mib", maxMiB)
+		}
+	}
 	return params
 }
 

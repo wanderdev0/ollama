@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/sync/semaphore"
@@ -387,5 +389,34 @@ func TestCheckpointTimingsDecode(t *testing.T) {
 	}
 	if lt.CheckpointsCreated == nil || *lt.CheckpointsCreated != 1 {
 		t.Fatal("checkpoints_created not read")
+	}
+}
+
+func TestAppendCacheDiskArgs(t *testing.T) {
+	if got := appendCacheDiskArgs(nil, "", "100", 1234); len(got) != 0 {
+		t.Fatalf("unset must pass nothing, got %v", got)
+	}
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "runner-999")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(dir, "not-ours")
+	if err := os.MkdirAll(keep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cacheDiskClear = sync.Once{}
+	got := strings.Join(appendCacheDiskArgs(nil, dir, "2048", 1234), " ")
+	if got != "--cache-disk "+filepath.Join(dir, "runner-1234")+" --cache-disk-mib 2048" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal("a stale runner directory must be cleared on the first runner")
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal("only runner-* directories may be removed")
+	}
+	if got := strings.Join(appendCacheDiskArgs(nil, dir, "x", 5678), " "); strings.Contains(got, "--cache-disk-mib") {
+		t.Fatalf("a bad limit must be dropped, got %q", got)
 	}
 }

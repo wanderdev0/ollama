@@ -224,6 +224,13 @@ var (
 	// --cache-ram: -1 for no limit, 0 to disable. Unset leaves llama-server's default (8192).
 	// It is per runner, so the worst case is this times the number of loaded models.
 	CacheRAM = String("OLLAMA_CACHE_RAM")
+	// CacheDisk is a directory for the prompt cache's disk tier (slop fork): entries the RAM
+	// limit would drop are written there, encrypted with a key that never leaves the runner.
+	// Each runner gets its own subdirectory. Unset is off. Do not share it between two ollama
+	// processes: each clears it when it starts its first runner.
+	CacheDisk = String("OLLAMA_CACHE_DISK")
+	// CacheDiskMax is the disk tier's size limit per runner, in MiB; unset or 0 is no limit.
+	CacheDiskMax = String("OLLAMA_CACHE_DISK_MAX")
 	// KvCacheDir selects the MLX persistent conversation-cache directory.
 	KvCacheDir = String("OLLAMA_KV_CACHE_DIR")
 	// KvCacheSize overrides its automatic disk capacity in bytes; zero disables it.
@@ -392,6 +399,8 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_KV_CACHE_SIZE":          {"OLLAMA_KV_CACHE_SIZE", KvCacheSize(), "MLX conversation disk-cache capacity in bytes (default: automatic; 0 disables)"},
 		"OLLAMA_KV_CACHE_POLICY":        {"OLLAMA_KV_CACHE_POLICY", KvCachePolicy(), "MLX idle cache retention: balanced (default), lean or warm"},
 		"OLLAMA_CACHE_RAM":              {"OLLAMA_CACHE_RAM", CacheRAM(), "Host-RAM prompt cache per loaded model, in MiB; -1 no limit, 0 off (default: llama-server's, 8192)"},
+		"OLLAMA_CACHE_DISK":             {"OLLAMA_CACHE_DISK", CacheDisk(), "Directory for the prompt cache's encrypted disk tier (default: off)"},
+		"OLLAMA_CACHE_DISK_MAX":         {"OLLAMA_CACHE_DISK_MAX", CacheDiskMax(), "Disk tier size limit per loaded model, in MiB (default: no limit)"},
 		"OLLAMA_GPU_OVERHEAD":           {"OLLAMA_GPU_OVERHEAD", GpuOverhead(), "Reserve a portion of VRAM per GPU (bytes)"},
 		"OLLAMA_POWER_INTERVALS":        {"OLLAMA_POWER_INTERVALS", PowerIntervals(), "Read interval per power source label or kind, e.g. box=200ms,rapl=100ms (minimum 50ms)"},
 		"OLLAMA_POWER_SOURCES":          {"OLLAMA_POWER_SOURCES", redactPowerSources(PowerSources()), "Power sources beside the GPUs, e.g. rapl,tasmota@http://plug (default: rapl when readable)"},
