@@ -1878,7 +1878,7 @@ func TestSelectLlamaServerPlacement(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OLLAMA_SCHED_SPREAD", tt.schedSpread)
 
-			selected, launchOpts := selectLlamaServerPlacement(systemInfo, tt.gpus, tt.predictedVRAM, tt.opts)
+			selected, launchOpts := selectLlamaServerPlacement(systemInfo, tt.gpus, tt.predictedVRAM, tt.opts, false)
 			require.Len(t, selected, tt.wantSelectedGPUs)
 			require.Equal(t, tt.wantLibrary, selected[0].Library)
 			if tt.wantGPUID != "" {
@@ -1892,6 +1892,46 @@ func TestSelectLlamaServerPlacement(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The sweep's case: dsv4 resident leaves 22.3 and 19.4 GiB free, and a 19 GiB vision model
+// arrives with OLLAMA_SINGLE_GPU_FIT_PERCENT=95. It used to take one card under 95%, fail
+// the 80%-of-free fit check and evict dsv4. Beside residents, a single card must now pass
+// the fit check too, and the fit check leaves room for the 19 GiB model on the 22.3 GiB card.
+func TestPlacementBesideResidentsAgreesWithFitCheck(t *testing.T) {
+	t.Setenv("OLLAMA_SINGLE_GPU_FIT_PERCENT", "95")
+	t.Setenv("OLLAMA_SCHED_SPREAD", "")
+	const gib = uint64(1) << 30
+	systemInfo := ml.SystemInfo{FreeMemory: 110 * gib}
+	gpus := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, FreeMemory: 22*gib + 3*gib/10},
+		{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, FreeMemory: 19*gib + 4*gib/10},
+	}
+
+	for _, tt := range []struct {
+		name            string
+		predicted       uint64
+		besideResidents bool
+		wantGPUs        int
+	}{
+		{"vision model fits one card beside dsv4", 19 * gib, true, 1},
+		{"within 95% but not the headroom: both cards", 21 * gib, true, 2},
+		{"same model on an idle box keeps the 95% packing", 21 * gib, false, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			placed, opts := selectLlamaServerPlacement(systemInfo, gpus, tt.predicted, api.DefaultOptions(), tt.besideResidents)
+			require.Len(t, placed, tt.wantGPUs)
+			if tt.besideResidents {
+				fits, _, _, _ := fitsInAvailableMemory(systemInfo, placed, opts, tt.predicted)
+				require.True(t, fits, "a placement chosen beside residents must pass the fit check")
+			}
+		})
+	}
+
+	// The headroom scales with the model, not with the free memory: dsv4 coming back
+	// beside the vision model (168.5 GiB free) fits, where 80% of free did not.
+	require.True(t, fitsBeside(147*gib+7*gib/10, 168*gib+gib/2))
+	require.False(t, fitsBeside(gib, gib+200<<20)) // at least 256 MiB
 }
 
 func testIntPtr(v int) *int {

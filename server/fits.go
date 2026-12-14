@@ -174,7 +174,7 @@ func (s *Scheduler) fits(ctx context.Context, m *Model, opts api.Options, numCtx
 			// must start from what the request asked for.
 			pass := *req
 			devices := freeAfterEvicting(gpus, runners, evicted)
-			placed, launchOpts, predictedForLoad, basis := s.dryPlacement(&pass, systemInfo, devices, f, completion, predictedCtx, numParallel)
+			placed, launchOpts, predictedForLoad, basis := s.dryPlacement(&pass, systemInfo, devices, f, completion, predictedCtx, numParallel, len(remaining) > 0)
 			resp.GPUIDs = resp.GPUIDs[:0]
 			for _, d := range placed {
 				resp.GPUIDs = append(resp.GPUIDs, d.ID)
@@ -202,7 +202,7 @@ func (s *Scheduler) fits(ctx context.Context, m *Model, opts api.Options, numCtx
 
 // dryPlacement is load's placement and prediction with the probe left out: an invocation
 // is predicted from its calibration where it has one and from metadata where it does not.
-func (s *Scheduler) dryPlacement(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, completion bool, predictedCtx, numParallel int) (placed []ml.DeviceInfo, launchOpts api.Options, predictedForLoad uint64, basis string) {
+func (s *Scheduler) dryPlacement(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, completion bool, predictedCtx, numParallel int, besideResidents bool) (placed []ml.DeviceInfo, launchOpts api.Options, predictedForLoad uint64, basis string) {
 	first := vramCalibrationKey(req, gpus, numParallel)
 	predicted := predictLlamaServerVRAM(s.vramCalibration, first, req, f, predictedCtx)
 	if s.vramCalibration.SampleCount(first) < 2 {
@@ -212,7 +212,7 @@ func (s *Scheduler) dryPlacement(req *LlmRequest, systemInfo ml.SystemInfo, gpus
 	}
 	placed, launchOpts, key, predicted, _ := settlePlacement(predicted,
 		func(estimate uint64) ([]ml.DeviceInfo, api.Options) {
-			return selectLlamaServerPlacement(systemInfo, gpus, estimate, req.opts)
+			return selectLlamaServerPlacement(systemInfo, gpus, estimate, req.opts, besideResidents)
 		},
 		func(placed []ml.DeviceInfo, opts api.Options, estimate uint64, _ bool) (api.Options, llm.CalibrationKey, uint64, bool) {
 			opts, key := req.settleBatch(systemInfo, placed, opts, estimate, completion, predictedCtx, numParallel)

@@ -1422,7 +1422,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 			loadGpus, launchOpts, calibrationKey, predicted, probed = settlePlacement(predicted,
 				func(estimate uint64) ([]ml.DeviceInfo, api.Options) {
-					return selectLlamaServerPlacement(systemInfo, gpus, estimate, req.opts)
+					return selectLlamaServerPlacement(systemInfo, gpus, estimate, req.opts, requireFull && len(s.loaded) > 0)
 				},
 				func(placed []ml.DeviceInfo, opts api.Options, estimate uint64, decideOnly bool) (api.Options, llm.CalibrationKey, uint64, bool) {
 					// Now the invocation is fully determined, so this key describes the load
@@ -2057,11 +2057,26 @@ func (req *LlmRequest) settleBatch(systemInfo ml.SystemInfo, placed []ml.DeviceI
 }
 
 // fitsInAvailableMemory is the pre-flight rule a load beside resident models must pass, or
-// the scheduler evicts: the prediction within 80% of what the placement has free, the rest
-// left as headroom.
+// the scheduler evicts: the prediction plus fitHeadroom within what the placement has free.
 func fitsInAvailableMemory(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, opts api.Options, predictedForLoad uint64) (fits bool, available, gpuFree uint64, systemLimited bool) {
 	available, gpuFree, systemLimited = availableMemoryForPlacement(systemInfo, gpus, opts)
-	return predictedForLoad <= available*80/100, available, gpuFree, systemLimited
+	return fitsBeside(predictedForLoad, available), available, gpuFree, systemLimited
+}
+
+// fitHeadroom is the slack a load beside resident models must leave: a tenth of its own
+// prediction, and at least 256 MiB. It used to be a fifth of the free memory, which scaled
+// with the wrong thing. A 19 GiB vision model on a card with 22.3 GiB free failed it, and
+// dsv4 (147.7 GiB) was evicted and reloaded on every vision call, ~50 s each time
+// (2026-12-05 and 12-09). The error the slack covers is the prediction's: of 1,807
+// calibrated loads since 2026-10-01 none used more than 0.16 GiB over its prediction, and
+// metadata-only predictions ran at most 5.3% (1.0 GiB, a 19 GiB vision model) over. No
+// load predicted under 12 GiB went over at all.
+func fitHeadroom(predicted uint64) uint64 {
+	return max(predicted/10, 256<<20)
+}
+
+func fitsBeside(predicted, available uint64) bool {
+	return predicted+fitHeadroom(predicted) <= available
 }
 
 const (
@@ -2221,7 +2236,11 @@ func gpusForPlacement(gpus []ml.DeviceInfo, opts api.Options) []ml.DeviceInfo {
 	return gpus
 }
 
-func selectLlamaServerPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
+// besideResidents says the load will have to pass fitsInAvailableMemory. A single card is
+// then chosen only where that check would pass too. Otherwise the two rules disagree: the
+// card is chosen under OLLAMA_SINGLE_GPU_FIT_PERCENT, fails the fit check, and a resident
+// model is evicted when both cards together had room.
+func selectLlamaServerPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM uint64, opts api.Options, besideResidents bool) ([]ml.DeviceInfo, api.Options) {
 	launchOpts := opts
 	if len(gpus) <= 1 || opts.NumGPU == 0 {
 		return gpus, launchOpts
@@ -2259,7 +2278,7 @@ func selectLlamaServerPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, 
 	}
 
 	if !envconfig.SchedSpread() && predictedVRAM > 0 {
-		gpu, available, ok := bestSingleGPUFit(systemInfo, groups, predictedVRAM)
+		gpu, available, ok := bestSingleGPUFit(systemInfo, groups, predictedVRAM, besideResidents)
 		if ok {
 			selected, launchOpts := singleLlamaServerGPUPlacement(gpu, launchOpts)
 			slog.Info("selecting single GPU for llama-server model",
@@ -2309,11 +2328,14 @@ func bestExplicitMainGPU(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, mai
 	return gpu, available, ok
 }
 
-func bestSingleGPUFit(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, predictedVRAM uint64) (gpu ml.DeviceInfo, available uint64, ok bool) {
+func bestSingleGPUFit(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, predictedVRAM uint64, besideResidents bool) (gpu ml.DeviceInfo, available uint64, ok bool) {
 	for _, group := range groups {
 		for _, candidate := range group {
 			candidateAvailable := availableMemoryForGPU(systemInfo, candidate)
 			if predictedVRAM > candidateAvailable*uint64(envconfig.SingleGPUFitPercent())/100 {
+				continue
+			}
+			if besideResidents && !fitsBeside(predictedVRAM, candidateAvailable) {
 				continue
 			}
 			if !ok || betterPlacementGPU(candidate, candidateAvailable, gpu, available) {
