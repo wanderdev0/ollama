@@ -420,3 +420,24 @@ func TestAppendCacheDiskArgs(t *testing.T) {
 		t.Fatalf("a bad limit must be dropped, got %q", got)
 	}
 }
+
+// TestCacheDiskSkipsTheFitProbe pins that the memory-fit probe (port 0) gets no disk tier:
+// it never serves a prompt, and it left an empty runner-0 directory behind on every load.
+// The runner directory is also what the reaper deletes when llama-server exits -- ollama
+// kills it with SIGKILL, so its own cleanup never runs and 1.86 GB entries were left on
+// disk -- so the helper must name nothing for a probe or an unset tier.
+func TestCacheDiskSkipsTheFitProbe(t *testing.T) {
+	dir := t.TempDir()
+	if got := appendCacheDiskArgs(nil, dir, "2048", 0); len(got) != 0 {
+		t.Fatalf("the fit probe must get no disk tier, got %v", got)
+	}
+	if got := cacheDiskRunnerDir(dir, 0); got != "" {
+		t.Fatalf("probe dir = %q, want empty", got)
+	}
+	if got := cacheDiskRunnerDir("", 1234); got != "" {
+		t.Fatalf("unset tier dir = %q, want empty", got)
+	}
+	if got := cacheDiskRunnerDir(dir, 1234); got != filepath.Join(dir, "runner-1234") {
+		t.Fatalf("runner dir = %q", got)
+	}
+}

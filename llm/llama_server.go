@@ -812,11 +812,21 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 // this is housekeeping, not secrecy.
 var cacheDiskClear sync.Once
 
+// cacheDiskRunnerDir is the disk tier's directory for the runner on port, or "" when the tier
+// is off.
+func cacheDiskRunnerDir(dir string, port int) string {
+	if dir == "" || port == 0 {
+		return ""
+	}
+	return filepath.Join(dir, "runner-"+strconv.Itoa(port))
+}
+
 // appendCacheDiskArgs passes OLLAMA_CACHE_DISK through as --cache-disk, one subdirectory per
 // runner: each llama-server clears its directory when it starts, so two runners must never
 // share one. A bad OLLAMA_CACHE_DISK_MAX is dropped with a warning, which means no limit.
 func appendCacheDiskArgs(params []string, dir, maxMiB string, port int) []string {
-	if dir == "" {
+	// port 0 is the memory-fit probe, which never serves a prompt.
+	if dir == "" || port == 0 {
 		return params
 	}
 	cacheDiskClear.Do(func() {
@@ -827,7 +837,7 @@ func appendCacheDiskArgs(params []string, dir, maxMiB string, port int) []string
 			}
 		}
 	})
-	params = append(params, "--cache-disk", filepath.Join(dir, "runner-"+strconv.Itoa(port)))
+	params = append(params, "--cache-disk", cacheDiskRunnerDir(dir, port))
 	if maxMiB != "" {
 		if n, err := strconv.Atoi(maxMiB); err != nil || n < 0 {
 			slog.Warn("ignoring OLLAMA_CACHE_DISK_MAX: want MiB as a non-negative integer", "value", maxMiB)
@@ -1275,6 +1285,12 @@ func (s *llamaServerRunner) startProcess() error {
 	// Reap subprocess when it exits.
 	go func(cmd *exec.Cmd, done chan struct{}) {
 		err := cmd.Wait()
+		// llama-server is stopped with SIGKILL, so its own cleanup never runs: whatever its
+		// prompt cache left on disk is removed here. The files are unreadable without the key
+		// that died with the process; deleting them is about not leaving them behind at all.
+		if dir := cacheDiskRunnerDir(envconfig.CacheDisk(), port); dir != "" {
+			_ = os.RemoveAll(dir)
+		}
 		s.doneErr = err
 		if msg := s.lastErrMsg(); err != nil && msg != "" {
 			slog.Error("llama-server terminated", "error", err, "exit", ExitStatusFromError(err))
