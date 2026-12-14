@@ -79,8 +79,12 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 		case qwenParserState_CollectingToolContent:
 			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
 		}
-		p.acc.Reset()
-		p.state = qwenParserState_LookingForToolStart
+		// The reset waits until the tool stream below has seen the last of an unclosed call,
+		// or its final fragment is never sent.
+		defer func() {
+			p.acc.Reset()
+			p.state = qwenParserState_LookingForToolStart
+		}()
 	}
 
 	var toolCalls []api.ToolCall
