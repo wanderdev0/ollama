@@ -167,6 +167,7 @@ func TestEventFrameCopiesEveryCommonField(t *testing.T) {
 			Weights: 70 << 30, KVCache: 14 << 30, Compute: 2 << 30, Output: 1 << 20,
 		},
 		MemoryHost:    &api.MemoryBreakdown{Weights: 2 << 30},
+		HostMemory:    &api.HostMemory{Mapped: 2 << 30},
 		WeightsOnDisk: 69 << 30,
 		Timings: &api.GenerationTimings{
 			PromptTokens: 4098, PromptTokensCached: cachedTokens(4097),

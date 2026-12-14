@@ -157,6 +157,14 @@ type llamaServerRunner struct {
 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
+	memHostMapped      uint64 // host buffers that are views of the model file (CPU_Mapped): file-backed, dropped rather than swapped
+	memHostPinned      uint64 // page-locked host buffers (CUDA_Host and the like): cannot be paged out at all
+
+	// residency caches the last read of the runner's /proc entries, because /api/ps is
+	// polled and a read walks the page tables of every mapping -- 13 ms on a 7 GB model.
+	residencyMu sync.Mutex
+	residency   *api.HostResidency
+	residencyAt time.Time
 
 	// memVRAMBreakdown and memHostBreakdown split memGPU and the host remainder by what
 	// each buffer is for, and memBreakdownByDevice does the same per device. The engine
@@ -1405,6 +1413,8 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	s.memHostMapped = 0
+	s.memHostPinned = 0
 	s.memVRAMBreakdown = api.MemoryBreakdown{}
 	s.memHostBreakdown = api.MemoryBreakdown{}
 	for k := range s.memBreakdownByDevice {
@@ -3215,12 +3225,21 @@ func fullyOffloaded(totalLayers, gpuLayers uint64, gpuLayerOverflow int) bool {
 }
 
 // MemoryBreakdownTotals splits what the load holds by what the memory is for: vram sums to
-// the same figure MemorySize reports as vram, and host to the remainder of its total.
+// the same figure MemorySize reports as vram, and host to everything the model holds in
+// host memory.
 //
 // The device split needs no correction -- the mmap view that complicates a total is a host
 // buffer, so it takes no part in a device figure, and the per-kind sums equal size_vram
-// exactly. Only the host side is adjusted, by the same overlap MemorySize removes and in
-// the same place, so that vram.Total()+host.Total() equals MemorySize's total.
+// exactly. The host side loses the same overlap MemorySize removes, since that part of
+// the view re-counts weights already on a device.
+//
+// host is reported on a full offload too. It used to be emptied there on the belief that
+// host buffers then only mirror the device copy, and that is wrong: a fully offloaded
+// gemma4:e2b keeps its 4480 MiB per-layer embedding table and 315 MiB of input embeddings
+// in CPU_Mapped views and 641 MiB of pinned CUDA_Host buffers, none of which is on a
+// device. So vram.Total()+host.Total() equals MemorySize's total only on a partial
+// offload; on a full one MemorySize still reports total == vram, because the scheduler
+// reads total > vram as "spilled to CPU" and calibration is fitted to that figure.
 func (s *llamaServerRunner) MemoryBreakdownTotals() (vram, host api.MemoryBreakdown) {
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
@@ -3229,13 +3248,112 @@ func (s *llamaServerRunner) MemoryBreakdownTotals() (vram, host api.MemoryBreakd
 		return api.MemoryBreakdown{}, api.MemoryBreakdown{}
 	}
 	vram, host = s.memVRAMBreakdown, s.memHostBreakdown
-	if fullyOffloaded(s.totalLayers, s.gpuLayers, s.gpuLayerOverflow) {
-		// Nothing is really on the host: what is reported there mirrors the device copy.
-		return vram, api.MemoryBreakdown{}
-	}
 	overlap := int64(s.mmapOverlap(s.memModelFileBacked, s.memCPUMappedModel))
 	host.Weights = max(0, host.Weights-overlap)
 	return vram, host
+}
+
+// HostMemory splits the host side of MemoryBreakdownTotals by how the kernel can reclaim
+// it, and reports how much of it is in RAM right now. Nil when the runner reported no
+// buffer sizes or holds nothing on the host.
+func (s *llamaServerRunner) HostMemory() *api.HostMemory {
+	_, host := s.MemoryBreakdownTotals()
+	if host.Total() <= 0 {
+		return nil
+	}
+	s.memoryMu.RLock()
+	overlap := s.mmapOverlap(s.memModelFileBacked, s.memCPUMappedModel)
+	mapped := int64(s.memHostMapped - min(overlap, s.memHostMapped))
+	pinned := int64(s.memHostPinned)
+	s.memoryMu.RUnlock()
+
+	hm := &api.HostMemory{
+		Mapped:    mapped,
+		Pinned:    pinned,
+		Allocated: max(0, host.Total()-mapped-pinned),
+	}
+	hm.Resident = s.hostResidency()
+	return hm
+}
+
+// hostResidency reads the runner's /proc entries, at most once per residencyTTL.
+func (s *llamaServerRunner) hostResidency() *api.HostResidency {
+	pid := s.Pid()
+	if pid <= 0 || s.modelPath == "" {
+		return nil
+	}
+	s.residencyMu.Lock()
+	defer s.residencyMu.Unlock()
+	if s.residency != nil && time.Since(s.residencyAt) < residencyTTL {
+		r := *s.residency
+		return &r
+	}
+	r := readHostResidency(fmt.Sprintf("/proc/%d", pid), filepath.Dir(s.modelPath))
+	s.residency, s.residencyAt = r, time.Now()
+	if r == nil {
+		return nil
+	}
+	c := *r
+	return &c
+}
+
+const residencyTTL = 2 * time.Second
+
+// readHostResidency reads a process's residency from procDir. mapped counts only
+// mappings of files under modelDir -- the model and its projector -- so that the shared
+// libraries, which are hundreds of MiB of file-backed memory in a CUDA process, are not
+// mistaken for the model. The rest are process-wide counters from status. Nil when the
+// entries cannot be read (not Linux, or the process is gone).
+func readHostResidency(procDir, modelDir string) *api.HostResidency {
+	status, err := os.ReadFile(filepath.Join(procDir, "status"))
+	if err != nil {
+		return nil
+	}
+	r := &api.HostResidency{}
+	for _, line := range strings.Split(string(status), "\n") {
+		name, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		kib := func() int64 {
+			n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(val), " kB"), 10, 64)
+			return n << 10
+		}
+		switch name {
+		case "RssAnon":
+			r.Anon = kib()
+		case "RssShmem":
+			r.Shmem = kib()
+		case "VmSwap":
+			r.Swap = kib()
+		}
+	}
+
+	f, err := os.Open(filepath.Join(procDir, "smaps"))
+	if err != nil {
+		return r
+	}
+	defer f.Close()
+	prefix := strings.TrimSuffix(modelDir, "/") + "/"
+	inModel := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) == 0 {
+			continue
+		}
+		// Every field line names itself with a trailing colon ("Rss:", "VmFlags:"); a
+		// mapping header starts with its address range: "7f..-7f.. r--s 0 fd:01 123 /path".
+		if !strings.HasSuffix(fields[0], ":") {
+			inModel = len(fields) >= 6 && strings.HasPrefix(fields[5], prefix)
+			continue
+		}
+		if inModel && fields[0] == "Rss:" && len(fields) >= 2 {
+			n, _ := strconv.ParseInt(fields[1], 10, 64)
+			r.Mapped += n << 10
+		}
+	}
+	return r
 }
 
 // LayerPlacement reports which device each layer landed on and which layers are
@@ -3878,7 +3996,7 @@ func addToBreakdown(b *api.MemoryBreakdown, kind string, bytes uint64) {
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
-	var total, gpu, modelFileBacked, cpuMappedModel uint64
+	var total, gpu, modelFileBacked, cpuMappedModel, hostMapped, hostPinned uint64
 	byDevice := make(map[string]uint64)
 	var vramBreakdown, hostBreakdown api.MemoryBreakdown
 	breakdownByDevice := make(map[string]api.MemoryBreakdown)
@@ -3909,6 +4027,12 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 			breakdownByDevice[dev] = b
 		} else {
 			addToBreakdown(&hostBreakdown, key.kind, buffer.bytes)
+			switch {
+			case strings.HasSuffix(key.backend, "_Mapped"):
+				hostMapped += buffer.bytes
+			case strings.HasSuffix(key.backend, "_Host"):
+				hostPinned += buffer.bytes
+			}
 		}
 	}
 
@@ -3916,6 +4040,8 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.memGPU = gpu
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
+	w.runner.memHostMapped = hostMapped
+	w.runner.memHostPinned = hostPinned
 	w.runner.vramByDevice = byDevice
 	w.runner.memVRAMBreakdown = vramBreakdown
 	w.runner.memHostBreakdown = hostBreakdown

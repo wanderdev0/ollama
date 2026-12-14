@@ -163,6 +163,8 @@ message EventFrame {
   optional RequestShape shape = 19;
   optional LeaseInfo lease = 20;
   optional MemoryBreakdown memory = 21;
+  // Everything the model holds in host memory (since 2026-12-14 not only a spill), and
+  // how that memory can be reclaimed. memory_host is NOT size_total minus size_vram.
   optional MemoryBreakdown memory_host = 22;
   int64 weights_on_disk = 23;
   // Which layers went where, when the server records that.
@@ -182,6 +184,7 @@ message EventFrame {
   // limit). Absent where the server cannot tell. A generation whose client disconnected has
   // no gen.end, so there is no "closed".
   string finish = 31;
+  optional HostMemory host_memory = 32;
 }
 
 // The decode speed this model is expected to reach on this placement.
@@ -369,6 +372,28 @@ message LoadEstimate {
 }
 
 // What a load's memory holds, split by kind.
+// A model's host memory by how the kernel can reclaim it. mapped + pinned + allocated equals
+// memory_host's total. See api.HostMemory.
+message HostMemory {
+  // Views of the model file: file-backed, dropped and re-read, never swapped.
+  optional int64 mapped = 1;
+  // Page-locked (CUDA_Host): neither dropped nor swapped.
+  optional int64 pinned = 2;
+  // Ordinary anonymous host buffers: swappable.
+  optional int64 allocated = 3;
+  // Live, sampled at most every 2 s. Absent where it cannot be read.
+  optional HostResidency resident = 4;
+}
+
+// The runner process's memory as the kernel counts it. Only mapped is the model's alone;
+// the rest are whole-process counters.
+message HostResidency {
+  optional int64 mapped = 1;
+  optional int64 anon = 2;
+  optional int64 shmem = 3;
+  optional int64 swap = 4;
+}
+
 message MemoryBreakdown {
   optional int64 weights = 1;
   optional int64 kv_cache = 2;
@@ -449,14 +474,16 @@ message ProcessModelResponse {
   optional RunnerActivity activity = 16;
   // Per device. Absent means the model is on the host, not that the split is unknown.
   repeated ProcessGPU gpus = 17;
-  // The same split for whatever this model spilled to host memory, absent when it spilled
-  // nothing. On the row and not only on the load edge because a spill is a state that lasts
-  // as long as the model is resident: `size` minus `size_vram` says how much went to the
-  // host, and this says what did.
+  // The same split for everything this model holds in host memory, absent when it holds
+  // nothing there. Since 2026-12-14 this includes what stays on the host on a full offload
+  // (CPU-side lookup tables such as gemma4's per-layer embeddings, pinned staging buffers),
+  // so it is NOT `size` minus `size_vram`; those keep upstream's meaning.
   optional MemoryBreakdown memory_host = 18;
   // The engine serving the model, e.g. "llama.cpp" or "mlx" (upstream, 2026-12). Absent for a
   // row still loading.
   string runner = 19;
+  // memory_host by how it can be reclaimed, with live residency.
+  optional HostMemory host_memory = 20;
 }
 
 // The /api/ps body, byte-identical to what that endpoint serves.

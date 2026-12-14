@@ -1958,13 +1958,16 @@ iGPUScan:
 			SizeVRAM:   int64(loadedVRAM),
 			SizeTotal:  int64(loadedTotal),
 		}
-		// What the load holds, split by what the memory is for. The host side is only
-		// non-empty on a spill, and it is what makes one actionable: SizeTotal exceeding
-		// SizeVRAM says how much went to the host, and this says what did.
+		// What the load holds, split by what the memory is for. The host side is a spill
+		// and also what stays on the host on a full offload: CPU-side lookup tables and
+		// pinned staging buffers.
 		if vram, host := llama.MemoryBreakdownTotals(); vram.Total() > 0 {
 			complete.Memory = &vram
 			if host.Total() > 0 {
 				complete.MemoryHost = &host
+				if hm, ok := llama.(interface{ HostMemory() *api.HostMemory }); ok {
+					complete.HostMemory = hm.HostMemory()
+				}
 			}
 		}
 		complete.WeightsOnDisk = llama.WeightsOnDisk()
@@ -3216,9 +3219,11 @@ type loadedModel struct {
 	gpus          []ml.DeviceID
 	vramByGPU     map[ml.DeviceID]uint64
 
-	// memHost is the same split for whatever spilled to the host: empty on a model that
+	// memHost is the same split for everything held on the host (since 2026-12-14 not only a spill): empty on a model that
 	// fits, and the reason a spill is visible on /api/ps and not only at the load edge.
 	memHost api.MemoryBreakdown
+	// hostMemory splits memHost by how it can be reclaimed, with live residency.
+	hostMemory *api.HostMemory
 
 	// memVRAM splits sizeVRAM by what the memory holds, and memByGPU does the same per
 	// device. weightsOnDisk is the size of the files loaded from, which is not memory and
@@ -3418,6 +3423,10 @@ func (r *runnerRef) reportLocked() loadedModel {
 			lm.memByGPU[dev] = r.llama.MemoryBreakdownByGPU(dev)
 		}
 		lm.memVRAM, lm.memHost = r.llama.MemoryBreakdownTotals()
+		// Reads /proc, cached inside the runner like Activity below.
+		if hm, ok := r.llama.(interface{ HostMemory() *api.HostMemory }); ok && lm.memHost.Total() > 0 {
+			lm.hostMemory = hm.HostMemory()
+		}
 		lm.weightsOnDisk = r.llama.WeightsOnDisk()
 		lm.placement = r.llama.LayerPlacement()
 		lm.bandwidthByGPU = r.bandwidthByGPU

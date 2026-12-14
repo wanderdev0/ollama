@@ -1491,15 +1491,18 @@ type ProcessModelResponse struct {
 	// and on a runner that reported no buffer sizes.
 	Memory *MemoryBreakdown `json:"memory,omitempty"`
 
-	// MemoryHost is the same split for whatever this model spilled to host memory, and is
-	// absent when it spilled nothing -- which is the common case and is why absence here
-	// means "no spill" rather than "not measured".
+	// MemoryHost is the same split for everything this model holds in host memory, and is
+	// absent when it holds nothing there. It is not only a spill: a fully offloaded model
+	// still keeps tables the engine looks up on the CPU -- gemma4:e2b's 4480 MiB per-layer
+	// embedding table -- and pinned staging buffers, and those are reported here too.
+	// (Until 2026-12-14 this was the spill alone and was empty on a full offload.)
 	//
-	// It is on the row and not only on the load edge because a spill is a state, not a
-	// moment: it lasts as long as the model is resident, and a client that connected after
-	// the load had no way to see it. Size minus SizeVRAM already said how much went to the
-	// host; this says what did, which is what makes it actionable.
+	// So it does NOT equal Size minus SizeVRAM. Those two are upstream's fields and keep
+	// upstream's meaning: on a full offload Size equals SizeVRAM, and Size exceeding
+	// SizeVRAM still means layers spilled. HostMemory says how this memory can be
+	// reclaimed and how much of it is in RAM right now.
 	MemoryHost *MemoryBreakdown `json:"memory_host,omitempty"`
+	HostMemory *HostMemory      `json:"host_memory,omitempty"`
 
 	// WeightsOnDisk is the size of the files the model was loaded from -- the quantized
 	// blob plus any projector. Read against Memory.Weights it says what the load cost
@@ -1838,6 +1841,54 @@ type PlacementRange struct {
 // Read Weights against KVCache to tell the two questions apart that a single total cannot:
 // whether a model is large, and whether its context is. They move independently -- weights
 // are fixed once quantization is chosen, and the cache is linear in context length.
+// HostMemory splits a model's host memory (MemoryHost) by how the kernel can reclaim it,
+// which is what decides whether it is really held: all host memory can be paged out, but
+// not in the same way.
+//
+// Mapped, Pinned and Allocated are what the engine reported allocating, sum to
+// MemoryHost's total, and do not change while the model is loaded. Resident is read live.
+type HostMemory struct {
+	// Mapped is views of the model file (CPU_Mapped). Its pages are file-backed: the
+	// kernel drops them under pressure and reads them back from disk, never writing them
+	// to swap, and only the pages the engine has touched are in RAM at all -- a lookup
+	// table is read row by row as tokens use it. Resident.Mapped says how much is in.
+	Mapped int64 `json:"mapped"`
+
+	// Pinned is page-locked buffers (CUDA_Host): staging for transfers to the device. The
+	// kernel can neither drop nor swap them; they are in RAM for as long as the model is
+	// loaded.
+	Pinned int64 `json:"pinned"`
+
+	// Allocated is ordinary host buffers (CPU, CPU_REPACK): anonymous memory, in RAM once
+	// written, and swapped out under pressure like any other.
+	Allocated int64 `json:"allocated"`
+
+	// Resident is what the runner process has in RAM and in swap now. Absent where it
+	// cannot be read (not Linux). Sampled at most every two seconds.
+	Resident *HostResidency `json:"resident,omitempty"`
+}
+
+// HostResidency is the runner process's memory as the kernel counts it.
+//
+// Only Mapped is the model's alone. Anon, Shmem and Swap are whole-process counters, so
+// they also include the engine's own heap and the CUDA runtime, a few hundred MiB on a
+// small model.
+type HostResidency struct {
+	// Mapped is how much of the model's files is in RAM in this process: the resident
+	// part of HostMemory.Mapped (plus a projector file, which is mapped but copied).
+	Mapped int64 `json:"mapped"`
+
+	// Anon is anonymous memory in RAM: Allocated, plus the process heap.
+	Anon int64 `json:"anon"`
+
+	// Shmem is shared memory in RAM. Under CUDA this is where pinned host memory lives,
+	// so it covers Pinned, plus the driver's own staging.
+	Shmem int64 `json:"shmem"`
+
+	// Swap is how much of the process is swapped out. Only anonymous memory can be.
+	Swap int64 `json:"swap"`
+}
+
 type MemoryBreakdown struct {
 	// Weights is the model's tensors.
 	Weights int64 `json:"weights"`
@@ -2473,9 +2524,11 @@ type EventFrame struct {
 	Lease *LeaseInfo `json:"lease,omitempty"`
 
 	// Memory splits SizeVRAM by what the memory holds; MemoryHost does the same for
-	// whatever spilled to the host. See the fields of the same name on ModelEvent.
+	// everything the model holds in host memory, and HostMemory says how that memory can
+	// be reclaimed. See the fields of the same name on ModelEvent.
 	Memory     *MemoryBreakdown `json:"memory,omitempty"`
 	MemoryHost *MemoryBreakdown `json:"memory_host,omitempty"`
+	HostMemory *HostMemory      `json:"host_memory,omitempty"`
 
 	// WeightsOnDisk is the size of the files the model was loaded from -- the quantized
 	// blob plus any projector. Read against Memory.Weights it says what the load cost
@@ -2626,14 +2679,17 @@ type ModelEvent struct {
 	Lease *LeaseInfo `json:"lease,omitempty"`
 
 	// Memory splits SizeVRAM by what the memory holds, and MemoryHost does the same for
-	// the part that did not fit on a device. On load.weights only Weights is populated,
-	// because nothing else has been allocated yet.
+	// everything the model holds in host memory -- a spill, and also what stays on the
+	// host on a full offload (CPU-side lookup tables, pinned staging buffers). On
+	// load.weights only Weights is populated, because nothing else has been allocated yet.
 	//
-	// MemoryHost is what makes a spill actionable rather than merely visible: SizeTotal
-	// exceeding SizeVRAM says how much went to the host, and this says what went. Weights
-	// spilling and a KV cache spilling are different problems with different fixes.
+	// MemoryHost does not equal SizeTotal minus SizeVRAM: SizeTotal exceeding SizeVRAM
+	// still means layers spilled, and on a full offload the two are equal while
+	// MemoryHost need not be empty. HostMemory splits MemoryHost by how it can be
+	// reclaimed. See ProcessModelResponse.
 	Memory     *MemoryBreakdown `json:"memory,omitempty"`
 	MemoryHost *MemoryBreakdown `json:"memory_host,omitempty"`
+	HostMemory *HostMemory      `json:"host_memory,omitempty"`
 
 	// WeightsOnDisk is the size of the files the model was loaded from -- the quantized
 	// blob plus any projector. Read against Memory.Weights it says what the load cost

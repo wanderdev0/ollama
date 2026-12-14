@@ -2926,6 +2926,7 @@ func frameFromEvent(ev api.ModelEvent, started time.Time) api.EventFrame {
 		SizeTotal:       ev.SizeTotal,
 		Memory:          ev.Memory,
 		MemoryHost:      ev.MemoryHost,
+		HostMemory:      ev.HostMemory,
 		WeightsOnDisk:   ev.WeightsOnDisk,
 		Placement:       ev.Placement,
 		Timings:         ev.Timings,
@@ -3108,8 +3109,9 @@ func (s *Server) processResponse() *api.ProcessResponse {
 			row.Memory = &breakdown
 		}
 		if v.memHost.Total() > 0 {
-			spilled := v.memHost
-			row.MemoryHost = &spilled
+			host := v.memHost
+			row.MemoryHost = &host
+			row.HostMemory = v.hostMemory
 		}
 		models = append(models, row)
 	}

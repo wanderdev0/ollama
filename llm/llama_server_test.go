@@ -5199,3 +5199,97 @@ func TestLlamaServerChatPassesToolCallDeltas(t *testing.T) {
 		t.Errorf("whole call = %+v", tc)
 	}
 }
+
+// TestHostMemoryOnFullOffload pins that a fully offloaded model still reports what it keeps
+// on the host. These are gemma4:e2b's buffer lines from 2026-12-14: every layer is on the
+// device, yet the per-layer embedding table (4480 MiB) and the input embeddings (315 MiB)
+// stay in CPU_Mapped views and the staging buffers are pinned. The host breakdown used to be
+// emptied on a full offload on the belief that it only mirrored the device copy; this is
+// the case that showed it does not. MemorySize must still say total == vram there, because
+// the scheduler reads total > vram as a spill.
+func TestHostMemoryOnFullOffload(t *testing.T) {
+	const mib = 1024 * 1024
+	runner := &llamaServerRunner{
+		vramByDevice:         make(map[string]uint64),
+		memBreakdownByDevice: make(map[string]api.MemoryBreakdown),
+		totalLayers:          36,
+		gpuLayers:            36,
+	}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	for _, line := range []string{
+		"load_tensors:   CPU_Mapped model buffer size =   315.00 MiB\n",
+		"load_tensors:        CUDA0 model buffer size =  1397.54 MiB\n",
+		"load_tensors:   CPU_Mapped model buffer size =  4480.00 MiB\n",
+		"llama_context:  CUDA_Host  output buffer size =     1.00 MiB\n",
+		"llama_kv_cache:      CUDA0 KV buffer size =   768.00 MiB\n",
+		"sched_reserve:      CUDA0 compute buffer size =   828.36 MiB\n",
+		"sched_reserve:  CUDA_Host compute buffer size =   640.37 MiB\n",
+		"mtmd_context:        CPU compute buffer size =     6.77 MiB\n",
+	} {
+		w.Write([]byte(line))
+	}
+
+	total, vram := runner.MemorySize()
+	if total != vram {
+		t.Errorf("MemorySize total %d != vram %d on a full offload; the scheduler would read a spill", total, vram)
+	}
+	_, host := runner.MemoryBreakdownTotals()
+	if host.Total() == 0 {
+		t.Fatal("host breakdown is empty on a full offload, but 5.3 GiB is held on the host")
+	}
+	hm := runner.HostMemory()
+	if hm == nil {
+		t.Fatal("HostMemory is nil")
+	}
+	if got := hm.Mapped / mib; got != 4795 {
+		t.Errorf("mapped = %d MiB, want 4795", got)
+	}
+	if got := hm.Pinned / mib; got != 641 {
+		t.Errorf("pinned = %d MiB, want 641", got)
+	}
+	if got := hm.Allocated / mib; got != 6 {
+		t.Errorf("allocated = %d MiB, want 6", got)
+	}
+	if hm.Mapped+hm.Pinned+hm.Allocated != host.Total() {
+		t.Errorf("mapped+pinned+allocated = %d, want memory_host total %d", hm.Mapped+hm.Pinned+hm.Allocated, host.Total())
+	}
+}
+
+// TestReadHostResidency pins the /proc parse: only mappings of files in the model's
+// directory count as the model's resident pages. Shared libraries are file-backed too and
+// in a CUDA process they are hundreds of MiB, so counting all of RssFile would report a
+// lookup table as mostly resident when almost none of it has been read.
+func TestReadHostResidency(t *testing.T) {
+	dir := t.TempDir()
+	status := "Name:\tllama-server\nVmRSS:\t 1636896 kB\nRssAnon:\t  411008 kB\nRssFile:\t  483520 kB\nRssShmem:\t  742368 kB\nVmSwap:\t     512 kB\n"
+	smaps := `7f0000000000-7f0100000000 r--s 00000000 fd:01 123 /models/blobs/sha256-abc
+Size:            4194304 kB
+Rss:              300000 kB
+VmFlags: rd sh mr
+7f0200000000-7f0200100000 r-xp 00000000 fd:01 456 /usr/lib/ollama/libggml-cuda.so
+Size:              1024 kB
+Rss:               90000 kB
+VmFlags: rd ex mr
+7f0300000000-7f0300100000 r--s 00000000 fd:01 124 /models/blobs/sha256-def
+Rss:               22836 kB
+7f0400000000-7f0400100000 rw-p 00000000 00:00 0 
+Rss:               50000 kB
+`
+	if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "smaps"), []byte(smaps), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := readHostResidency(dir, "/models/blobs")
+	if r == nil {
+		t.Fatal("nil residency")
+	}
+	want := api.HostResidency{Mapped: 322836 << 10, Anon: 411008 << 10, Shmem: 742368 << 10, Swap: 512 << 10}
+	if *r != want {
+		t.Errorf("residency = %+v, want %+v", *r, want)
+	}
+	if readHostResidency(filepath.Join(dir, "missing"), "/models/blobs") != nil {
+		t.Error("residency of a missing process should be nil")
+	}
+}
