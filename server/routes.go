@@ -4017,7 +4017,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, err := chatPrompt(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, suffixOffset, media, err := chatPromptWithSuffix(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate, req.EphemeralSuffix)
 	if err != nil {
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -4089,6 +4089,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			FormatFrames:    formatFrames,
 			// The engine's running count on every chunk, when the client asked to see it.
 			IncludeIntermediateMetrics: req.StreamMetrics,
+			EphemeralSuffixOffset:      suffixOffset,
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return
@@ -4240,6 +4241,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		TopLogprobs: req.TopLogprobs,
 
 		IncludeIntermediateMetrics: req.StreamMetrics,
+		EphemeralSuffix:            req.EphemeralSuffix,
 	}, truncate)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)

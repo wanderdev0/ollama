@@ -718,3 +718,23 @@ func TestRenderPromptResolvesDynamicGemma4Renderer(t *testing.T) {
 		})
 	}
 }
+
+func TestEphemeralSuffixOffset(t *testing.T) {
+	cases := []struct {
+		name, full, ref, suffix string
+		want                    int
+	}{
+		{"plain", "<u>hi FRAME</u><a>", "<u>hi</u><a>", " FRAME", 5},
+		// the suffix's first byte matches the closing text: cap at the suffix
+		{"suffix starts like the close", "<u>hi<x</u><a>", "<u>hi</u><a>", "<x", 5},
+		// the template trims the content's end: parts one byte early, no harm
+		{"trimmed", "<u>hi\n\nFRAME</u>", "<u>hi</u>", "\nFRAME", 5},
+		// earlier text rendered differently: parts before the suffix
+		{"earlier change", "<u n=2>hi FRAME</u>", "<u n=1>hi</u>", " FRAME", 5},
+	}
+	for _, tc := range cases {
+		if got := ephemeralSuffixOffset(tc.full, tc.ref, tc.suffix); got != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

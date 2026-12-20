@@ -282,6 +282,10 @@ type CompletionRequest struct {
 	// stream_metrics needs it.
 	IncludeIntermediateMetrics bool
 
+	// EphemeralSuffixOffset is the byte offset in Prompt where api.ChatRequest's
+	// EphemeralSuffix starts, or 0 when there is none.
+	EphemeralSuffixOffset int
+
 	// Meta is the caller's hint and the request's shape, passed back on the
 	// generation-done callback.
 	Meta *api.GenerationMeta
@@ -299,6 +303,8 @@ type ChatRequest struct {
 	TopLogprobs int
 	// IncludeIntermediateMetrics adds cumulative metrics to non-final responses; final responses always include metrics.
 	IncludeIntermediateMetrics bool
+	// EphemeralSuffix is api.ChatRequest's, passed to the engine, which appends it to the last message.
+	EphemeralSuffix string
 	// Meta is the caller's hint and the request's shape, passed back on the
 	// generation-done callback.
 	Meta *api.GenerationMeta

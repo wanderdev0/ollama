@@ -199,6 +199,14 @@ type ChatRequest struct {
 
 	// Hint is what the caller says this request is for. See RequestHint.
 	Hint *RequestHint `json:"hint,omitempty"`
+
+	// EphemeralSuffix is text appended to the end of the last message for this turn only:
+	// a frame the client sends once and drops next turn. The engine keeps a context
+	// checkpoint where the suffix starts, so the next turn, with the suffix gone and the
+	// conversation extended, resumes there rather than at the last message's start. That
+	// matters on hybrid and sliding-window models, which cannot roll back to an arbitrary
+	// position.
+	EphemeralSuffix string `json:"ephemeral_suffix,omitempty"`
 }
 
 // RequestHint is what a caller says a request is for. It is optional and advisory: today it is

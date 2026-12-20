@@ -352,6 +352,37 @@ func (s *llamaServerRunner) completionPrompt(prompt, leadingBOS string) string {
 	return prompt
 }
 
+// ephemeralSuffixOffset moves req.EphemeralSuffixOffset from req.Prompt into the prompt
+// as sent, which has had its leading BOS stripped and its media markers replaced. It
+// gives 0, no checkpoint, when the prompt went out as tokens (truncated) or the prefix
+// is not a prefix of what is sent.
+func (s *llamaServerRunner) ephemeralSuffixOffset(req CompletionRequest, sent any) int {
+	off := req.EphemeralSuffixOffset
+	if off <= 0 || off > len(req.Prompt) {
+		return 0
+	}
+
+	var sentStr string
+	switch p := sent.(type) {
+	case string:
+		sentStr = p
+	case llamaServerMultimodalPrompt:
+		sentStr = p.PromptString
+	default:
+		return 0
+	}
+
+	prefix := s.completionPrompt(req.Prompt[:off], req.LeadingBOS)
+	for _, media := range req.Media {
+		prefix = strings.Replace(prefix, fmt.Sprintf("[img-%d]", media.ID), s.llamaServerMediaMarker(), 1)
+	}
+	if !strings.HasPrefix(sentStr, prefix) {
+		slog.Warn("ephemeral suffix: the prompt's prefix changed on the way to the engine, no checkpoint")
+		return 0
+	}
+	return len(prefix)
+}
+
 func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 	if s.metadata == nil {
 		return false
@@ -1725,6 +1756,9 @@ type llamaServerCompletionRequest struct {
 	NProbs          int             `json:"n_probs,omitempty"`
 	PreservedTokens []string        `json:"preserved_tokens,omitempty"`
 	TimingsPerToken bool            `json:"timings_per_token,omitempty"`
+	// EphemeralSuffixOffset is the byte offset of the ephemeral suffix in the prompt string
+	// as sent, where the engine keeps a checkpoint.
+	EphemeralSuffixOffset int `json:"ephemeral_suffix_offset,omitempty"`
 }
 
 // schemaGrammars caches the grammars llama-server derives from JSON schemas,
@@ -2077,6 +2111,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			MultimodalData: mediaData,
 		}
 	}
+	lsReq.EphemeralSuffixOffset = s.ephemeralSuffixOffset(req, lsReq.Prompt)
 
 	buffer := &bytes.Buffer{}
 	enc := json.NewEncoder(buffer)
@@ -2699,6 +2734,9 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		"presence_penalty":  req.Options.PresencePenalty,
 		"typical_p":         req.Options.TypicalP,
 		"seed":              req.Options.Seed,
+	}
+	if req.EphemeralSuffix != "" {
+		body["ephemeral_suffix"] = req.EphemeralSuffix
 	}
 	if req.IncludeIntermediateMetrics {
 		// Without this llama-server attaches its timings only to the final chunk, so a

@@ -21,6 +21,22 @@ type tokenizeFunc func(context.Context, string) ([]int, error)
 // chatPrompt truncates any messages that exceed the context window of the model, making sure to always include 1) the
 // latest message and 2) system messages
 func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, _ error) {
+	prompt, _, media, err := chatPromptWithSuffix(ctx, m, tokenize, opts, msgs, tools, think, truncate, "")
+	return prompt, media, err
+}
+
+// chatPromptWithSuffix is chatPrompt with an ephemeral suffix appended to the last
+// message. It also returns the suffix's byte offset in the prompt: where a render of the
+// same messages without it parts from this one, capped at the suffix's own position. 0
+// means no suffix, or no render to compare (MLX image prompts).
+func chatPromptWithSuffix(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool, suffix string) (prompt string, suffixOffset int, media []llm.MediaData, _ error) {
+	if suffix != "" && len(msgs) > 0 {
+		msgs = slices.Clone(msgs)
+		msgs[len(msgs)-1].Content += suffix
+	} else {
+		suffix = ""
+	}
+
 	var system []api.Message
 
 	// TODO: This is only a truncation heuristic; llama-server handles the
@@ -45,12 +61,12 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 
 			p, err := renderPrompt(m, append(system, msgs[i:]...), tools, think)
 			if err != nil {
-				return "", nil, err
+				return "", 0, nil, err
 			}
 
 			s, err := tokenize(ctx, p)
 			if err != nil {
-				return "", nil, err
+				return "", 0, nil, err
 			}
 
 			ctxLen := len(s)
@@ -79,27 +95,58 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 
 	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
 	if err != nil {
-		return "", nil, err
+		return "", 0, nil, err
 	}
 
 	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
 	if len(media) > 0 && m.IsMLX() && m.Config.Renderer == "inkling2" {
 		prompt, offsets, err := renderers.RenderInkling2WithImages(renderMsgs, tools, think)
 		if err != nil {
-			return "", nil, err
+			return "", 0, nil, err
 		}
 		for i := range media {
 			media[i].TagOffsets = offsets[media[i].ID]
 		}
-		return prompt, media, nil
+		return prompt, 0, media, nil
 	}
 
 	p, err := renderPrompt(m, renderMsgs, tools, think)
 	if err != nil {
-		return "", nil, err
+		return "", 0, nil, err
+	}
+	if suffix == "" {
+		return p, 0, media, nil
 	}
 
-	return p, media, nil
+	refMsgs := slices.Clone(renderMsgs)
+	last := &refMsgs[len(refMsgs)-1]
+	last.Content = strings.TrimSuffix(last.Content, suffix)
+	ref, err := renderPrompt(m, refMsgs, tools, think)
+	if err != nil {
+		return "", 0, nil, err
+	}
+
+	return p, ephemeralSuffixOffset(p, ref, suffix), media, nil
+}
+
+// ephemeralSuffixOffset is where the renders with and without the suffix part, capped at
+// the suffix's position in case its first bytes match the template's closing text. A
+// template that renders earlier text differently once the suffix is there parts them
+// sooner; the checkpoint then lands before the suffix, and that is logged. A gap of
+// whitespace alone is a template trimming the content's end, which is harmless.
+func ephemeralSuffixOffset(full, ref, suffix string) int {
+	k := 0
+	for k < len(full) && k < len(ref) && full[k] == ref[k] {
+		k++
+	}
+	at := strings.LastIndex(full, suffix)
+	if at < 0 || (k < at && strings.TrimSpace(full[k:at]) != "") {
+		slog.Warn("ephemeral suffix: the template rendered earlier text differently with the suffix", "parted_at", k, "suffix_at", at)
+	}
+	if at >= 0 && at < k {
+		return at
+	}
+	return k
 }
 
 func imageTaggedMessages(m *Model, msgs []api.Message, start int, clearImages bool) ([]api.Message, []llm.MediaData, error) {
