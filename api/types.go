@@ -134,6 +134,11 @@ type GenerateRequest struct {
 	// each with an associated log probability. Only applies when Logprobs is true.
 	// Valid values are 0-20. Default is 0 (only return the selected token's logprob).
 	TopLogprobs int `json:"top_logprobs,omitempty"`
+	// CachePrompt, when set to false, evaluates the whole prompt instead of reusing any of it
+	// from the engine's prompt cache, so repeated seeded requests are computed the same way.
+	// Unset means true. The prompt is still cached afterwards, for requests that allow it.
+	CachePrompt *bool `json:"cache_prompt,omitempty"`
+
 	// Hint is what the caller says this request is for. See RequestHint.
 	Hint *RequestHint `json:"hint,omitempty"`
 }
@@ -207,6 +212,11 @@ type ChatRequest struct {
 	// matters on hybrid and sliding-window models, which cannot roll back to an arbitrary
 	// position.
 	EphemeralSuffix string `json:"ephemeral_suffix,omitempty"`
+
+	// CachePrompt, when set to false, evaluates the whole prompt instead of reusing any of it
+	// from the engine's prompt cache, so repeated seeded requests are computed the same way.
+	// Unset means true. The prompt is still cached afterwards, for requests that allow it.
+	CachePrompt *bool `json:"cache_prompt,omitempty"`
 }
 
 // RequestHint is what a caller says a request is for. It is optional and advisory: today it is

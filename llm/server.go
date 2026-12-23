@@ -286,6 +286,9 @@ type CompletionRequest struct {
 	// EphemeralSuffix starts, or 0 when there is none.
 	EphemeralSuffixOffset int
 
+	// NoPromptCache evaluates the whole prompt, reusing nothing: cache_prompt false in the API.
+	NoPromptCache bool
+
 	// Meta is the caller's hint and the request's shape, passed back on the
 	// generation-done callback.
 	Meta *api.GenerationMeta
@@ -305,6 +308,8 @@ type ChatRequest struct {
 	IncludeIntermediateMetrics bool
 	// EphemeralSuffix is api.ChatRequest's, passed to the engine, which appends it to the last message.
 	EphemeralSuffix string
+	// NoPromptCache evaluates the whole prompt, reusing nothing: cache_prompt false in the API.
+	NoPromptCache bool
 	// Meta is the caller's hint and the request's shape, passed back on the
 	// generation-done callback.
 	Meta *api.GenerationMeta

@@ -5293,3 +5293,49 @@ Rss:               50000 kB
 		t.Error("residency of a missing process should be nil")
 	}
 }
+
+// The API's cache_prompt false reaches the engine on both request forms, and leaving it unset
+// keeps the cache on.
+func TestLlamaServerNoPromptCache(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		t.Run(fmt.Sprintf("off=%v", off), func(t *testing.T) {
+			var sent map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					fmt.Fprint(w, `{"status":"ok"}`)
+					return
+				}
+				json.NewDecoder(r.Body).Decode(&sent)
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintln(w, `data: {"content":"ok","stop":true,"timings":{"prompt_n":1,"prompt_ms":1,"predicted_n":1,"predicted_ms":1}}`)
+			}))
+			defer srv.Close()
+
+			parts := strings.Split(srv.URL, ":")
+			var port int
+			fmt.Sscanf(parts[len(parts)-1], "%d", &port)
+			runner := &llamaServerRunner{
+				port:    port,
+				cmd:     fakeRunningCmd(),
+				sem:     semaphore.NewWeighted(1),
+				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+			}
+
+			opts := api.DefaultOptions()
+			if err := runner.Completion(t.Context(), CompletionRequest{Prompt: "test", Options: &opts, NoPromptCache: off}, func(CompletionResponse) {}); err != nil {
+				t.Fatal(err)
+			}
+			if sent["cache_prompt"] != !off {
+				t.Errorf("completion sent cache_prompt = %v, want %v", sent["cache_prompt"], !off)
+			}
+
+			chat, err := runner.llamaServerChatRequest(ChatRequest{Options: &opts, NoPromptCache: off}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if chat["cache_prompt"] != !off {
+				t.Errorf("chat sent cache_prompt = %v, want %v", chat["cache_prompt"], !off)
+			}
+		})
+	}
+}

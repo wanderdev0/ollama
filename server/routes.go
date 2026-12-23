@@ -659,6 +659,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					Shift:       req.Shift == nil || *req.Shift,
 					Logprobs:    req.Logprobs,
 					TopLogprobs: req.TopLogprobs,
+
+					NoPromptCache: req.CachePrompt != nil && !*req.CachePrompt,
 				}, genTruncate)
 				if err != nil {
 					slog.Error("chat template prompt error", "error", err)
@@ -778,6 +780,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			NoPromptCache:   req.CachePrompt != nil && !*req.CachePrompt,
 		}, func(cr llm.CompletionResponse) {
 			if parserErr != nil {
 				return
@@ -4090,6 +4093,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			// The engine's running count on every chunk, when the client asked to see it.
 			IncludeIntermediateMetrics: req.StreamMetrics,
 			EphemeralSuffixOffset:      suffixOffset,
+			NoPromptCache:              req.CachePrompt != nil && !*req.CachePrompt,
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return
@@ -4242,6 +4246,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 
 		IncludeIntermediateMetrics: req.StreamMetrics,
 		EphemeralSuffix:            req.EphemeralSuffix,
+		NoPromptCache:              req.CachePrompt != nil && !*req.CachePrompt,
 	}, truncate)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)
